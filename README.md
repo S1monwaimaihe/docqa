@@ -13,7 +13,8 @@
   - 2026-12-16 完成：config.py / log.py / llm.py，pydantic-settings 配置校验、日志、超时重试与 LLMError 处理
 - [x] W5 FastAPI 服务化
   - 2026-12-16 完成：GET /health、POST /ask、POST /ask/stream（SSE 流式），检索抽成 rag.py，LLMError→502 / SSE error
-- [ ] W6 网页界面
+- [x] W6 网页界面
+  - 2026-12-16 完成：static/index.html 单页（fetch 读 /ask/stream SSE，逐字渲染 + 引用来源 chip + 加载/错误提示），app.py 挂载 StaticFiles 与首页路由
 - [ ] W7 测试与评估
 - [ ] W8 Docker 与收尾
 
@@ -22,4 +23,4 @@
 
 ## 进度记录
 - 2026-12-16 初始化项目
-- 2026-12-16 W1–W5 完成（细节见上方进度列表）
+- 2026-12-16 W1–W6 完成（细节见上方进度列表）

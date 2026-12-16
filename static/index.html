@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>docqa · 文档问答助手</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f5f6f8; color: #1f2328; font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+  main { max-width: 760px; margin: 40px auto; padding: 0 16px 40px; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  .sub { color: #6b7280; font-size: 14px; margin: 0 0 20px; }
+  form { display: flex; gap: 8px; }
+  input { flex: 1; padding: 12px 14px; font-size: 15px; border: 1px solid #e5e7eb; border-radius: 10px; outline: none; }
+  input:focus { border-color: #2563eb; }
+  button { padding: 0 20px; font-size: 15px; border: 0; border-radius: 10px; background: #2563eb; color: #fff; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .status { min-height: 20px; margin: 10px 0 0; font-size: 13px; color: #6b7280; }
+  .sources { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .chip { font-size: 12px; padding: 3px 10px; border-radius: 999px; background: #eef2ff; color: #3730a3; }
+  .answer { margin-top: 14px; padding: 18px 20px; min-height: 90px; background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; font-size: 15px; line-height: 1.75; white-space: pre-wrap; word-break: break-word; }
+  .answer.streaming::after { content: "▍"; color: #9ca3af; }
+  .error { color: #b91c1c; }
+</style>
+</head>
+<body>
+<main>
+  <h1>docqa · 文档问答助手</h1>
+  <p class="sub">基于 RAG 回答提问，并给出引用页码与相似度</p>
+  <form id="form">
+    <input id="question" maxlength="500" placeholder="例如：T-081 这页讲了什么？" autocomplete="off">
+    <button id="ask-btn" type="submit">提问</button>
+  </form>
+  <p id="status" class="status"></p>
+  <div id="sources" class="sources"></div>
+  <div id="answer" class="answer"></div>
+</main>
+<script>
+const form = document.getElementById("form");
+const input = document.getElementById("question");
+const btn = document.getElementById("ask-btn");
+const statusEl = document.getElementById("status");
+const sourcesEl = document.getElementById("sources");
+const answerEl = document.getElementById("answer");
+
+function showError(msg) {
+  answerEl.textContent = "";
+  const div = document.createElement("div");
+  div.className = "error";
+  div.textContent = "请求失败：" + msg;
+  answerEl.appendChild(div);
+}
+
+form.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const question = input.value.trim();
+  if (!question) return;
+
+  btn.disabled = true;
+  statusEl.textContent = "检索中…";
+  sourcesEl.innerHTML = "";
+  answerEl.textContent = "";
+  answerEl.classList.add("streaming");
+
+  try {
+    const resp = await fetch("/ask/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question }),
+    });
+    if (!resp.ok) {
+      let detail = "HTTP " + resp.status;
+      try {
+        const j = await resp.json();
+        if (j.detail) detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
+      } catch (_) {}
+      throw new Error(detail);
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+
+    const handleBlock = (block) => {
+      let event = "message";
+      const dataLines = [];
+      for (const line of block.split("\n")) {
+        if (line.startsWith("event:")) event = line.slice(6).trim();
+        else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+      }
+      if (!dataLines.length) return;
+      const raw = dataLines.join("\n");
+
+      if (event === "sources") {
+        for (const s of JSON.parse(raw)) {
+          const chip = document.createElement("span");
+          chip.className = "chip";
+          chip.textContent = "第" + s.page + "页 · " + Number(s.score).toFixed(3);
+          sourcesEl.appendChild(chip);
+        }
+      } else if (event === "error") {
+        throw new Error(JSON.parse(raw).detail || "服务端错误");
+      } else if (event === "done") {
+        statusEl.textContent = "完成";
+      } else {
+        const j = JSON.parse(raw);
+        if (j.delta) {
+          statusEl.textContent = "生成中…";
+          answerEl.textContent += j.delta;
+        }
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf("\n\n")) !== -1) {
+        const block = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 2);
+        if (block.trim()) handleBlock(block);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) handleBlock(buffer);
+    if (statusEl.textContent !== "完成") statusEl.textContent = "完成";
+  } catch (err) {
+    statusEl.textContent = "";
+    sourcesEl.innerHTML = "";
+    showError(err.message);
+  } finally {
+    btn.disabled = false;
+    answerEl.classList.remove("streaming");
+  }
+});
+</script>
+</body>
+</html>
