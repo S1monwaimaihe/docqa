@@ -1,0 +1,23 @@
+[
+  {"id": "q01", "type": "positive", "question": "这本战术库的标题是什么？涉及哪张地图？", "keywords": [], "keywords_any": ["Anubis", "阿努比斯"], "pages": [1]},
+  {"id": "q02", "type": "positive", "question": "CT-001 的战术名称是什么？", "keywords": ["Navi清A外"], "pages": [7, 2]},
+  {"id": "q03", "type": "positive", "question": "CT-003 的名称和编号是什么？", "keywords": ["CT-003", "G2"], "pages": [9, 2]},
+  {"id": "q04", "type": "positive", "question": "CT-007 是哪个战队的什么战术？", "keywords": ["C9", "中出"], "pages": [13, 14, 15, 2]},
+  {"id": "q05", "type": "positive", "question": "CT-024 的名称是什么？", "keywords": ["液体"], "pages": [39, 40, 2]},
+  {"id": "q06", "type": "positive", "question": "CT-035 是谁的什么战术？", "keywords": ["小蜜蜂"], "pages": [55, 2]},
+  {"id": "q07", "type": "positive", "question": "CT-040 叫什么？", "keywords": ["B双柱架构"], "pages": [62, 3]},
+  {"id": "q08", "type": "positive", "question": "CT-041 的名称是什么？", "keywords": ["B包死点"], "pages": [63, 3]},
+  {"id": "q09", "type": "positive", "question": "CT-042 是什么战术？", "keywords": ["Rush"], "pages": [65, 66, 3]},
+  {"id": "q10", "type": "positive", "question": "CT-043 的名称是什么？", "keywords": ["整体防守架构"], "pages": [67, 3]},
+  {"id": "q11", "type": "positive", "question": "CT-008 的名称是什么？", "keywords": ["不丢桥烟"], "pages": [16, 2]},
+  {"id": "q12", "type": "positive", "question": "T-081 的主题是什么？", "keywords": ["非预瞄", "runboost"], "pages": [200, 201, 5]},
+  {"id": "q13", "type": "positive", "question": "T-081 主要展示的是什么内容，属于哪一方？", "keywords": ["非预瞄位", "进攻"], "pages": [200, 201, 5]},
+  {"id": "q14", "type": "positive", "question": "T-081 所在页面底部标注的系列名称是什么？", "keywords": ["BOSHGG"], "pages": [200, 201, 5]},
+  {"id": "q15", "type": "positive", "question": "CT 防守方共有多少内容条目？", "keywords": ["49"], "pages": [1, 6]},
+  {"id": "q16", "type": "positive", "question": "战术目录页关于命名和编号的说明是什么？", "keywords": ["沿用来源", "索引"], "pages": [2, 3, 4, 5]},
+  {"id": "q17", "type": "positive", "question": "原站战术图按什么顺序排列？", "keywords": ["来源顺序"], "pages": [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201]},
+  {"id": "q18", "type": "positive", "question": "CT 防守方一共收录了多少张战术图？", "keywords": ["76"], "pages": [6]},
+  {"id": "n01", "type": "negative", "question": "阿努比斯地图的胜率是多少？", "keywords": [], "pages": []},
+  {"id": "n02", "type": "negative", "question": "这份资料里提到的教练是谁？", "keywords": [], "pages": []},
+  {"id": "n03", "type": "negative", "question": "作者最喜欢的选手是哪位？", "keywords": [], "pages": []}
+]

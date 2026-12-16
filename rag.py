@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -7,6 +8,8 @@ from sentence_transformers import SentenceTransformer
 DATA_DIR = Path("data")
 EMBED_MODEL = "BAAI/bge-small-zh-v1.5"
 TOP_K = 4
+ID_RE = re.compile(r"(?:CT|T)-\d{3}")
+ID_BOOST = 0.5
 
 
 class Retriever:
@@ -21,7 +24,15 @@ class Retriever:
 
     def search(self, question: str) -> list[dict]:
         qv = self.model.encode([question], normalize_embeddings=True)[0]
-        scores = self.vectors @ qv
+        scores = (self.vectors @ qv).astype(float)
+
+        ids = set(ID_RE.findall(question.upper()))
+        if ids:
+            for i, chunk in enumerate(self.chunks):
+                text = chunk["text"].upper()
+                if any(code in text for code in ids):
+                    scores[i] += ID_BOOST
+
         order = np.argsort(-scores)[: self.top_k]
         return [
             {

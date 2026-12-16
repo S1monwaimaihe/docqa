@@ -12,3 +12,12 @@ dependencies = [
     "sentence-transformers>=6.3.0",
     "uvicorn>=0.57.0",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
