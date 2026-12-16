@@ -1,5 +1,7 @@
+import json
 import logging
 import time
+from collections.abc import Iterator
 
 import httpx
 
@@ -66,3 +68,45 @@ def chat(prompt: str) -> str:
             time.sleep(wait)
 
     raise LLMError(f"调用失败，重试 {settings.max_retries} 次后放弃: {last_err}") from last_err
+
+
+def chat_stream(prompt: str) -> Iterator[str]:
+    payload = {
+        "model": settings.deepseek_model,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    headers = {"Authorization": f"Bearer {settings.deepseek_api_key}"}
+    start = time.perf_counter()
+    usage: dict = {}
+
+    with httpx.stream("POST", settings.base_url, headers=headers, json=payload, timeout=settings.timeout) as resp:
+        if resp.status_code in (401, 403):
+            raise LLMAuthError(f"API key 无效或无权限 (HTTP {resp.status_code})")
+        if resp.status_code >= 400:
+            resp.read()
+            raise LLMError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+
+        for line in resp.iter_lines():
+            if not line.startswith("data: "):
+                continue
+            data_str = line[6:].strip()
+            if data_str == "[DONE]":
+                break
+            chunk = json.loads(data_str)
+            if chunk.get("usage"):
+                usage = chunk["usage"]
+            choices = chunk.get("choices") or []
+            if choices and choices[0]["delta"].get("content"):
+                yield choices[0]["delta"]["content"]
+
+    elapsed = time.perf_counter() - start
+    logger.info(
+        "stream ok model=%s prompt_tokens=%d completion_tokens=%d elapsed=%.2fs",
+        settings.deepseek_model,
+        usage.get("prompt_tokens", 0),
+        usage.get("completion_tokens", 0),
+        elapsed,
+    )
+
