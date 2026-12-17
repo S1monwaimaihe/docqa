@@ -17,8 +17,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 # 1) 先只拷贝依赖清单并安装：代码改动时可复用这一层缓存
+#    uv 缓存用 BuildKit cache mount，不写进镜像层（依赖已锁定为 CPU 版 torch）
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-install-project
 
 # 2) 再拷贝运行所需代码（data/ 与 .env 不进镜像，运行期挂载/注入）
 COPY app.py config.py llm.py log.py rag.py ./

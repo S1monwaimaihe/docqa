@@ -10,8 +10,17 @@ dependencies = [
     "pypdf>=7.4.0",
     "python-dotenv>=1.2.4",
     "sentence-transformers>=6.3.0",
+    "torch==2.15.0",
     "uvicorn>=0.57.0",
 ]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

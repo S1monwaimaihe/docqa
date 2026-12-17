@@ -1,5 +1,7 @@
 # docqa · 文档问答助手（RAG）
 
+[![CI](https://github.com/S1monwaimaihe/docqa/actions/workflows/ci.yml/badge.svg)](https://github.com/S1monwaimaihe/docqa/actions/workflows/ci.yml)
+
 上传 PDF 文档，基于检索增强问答并给出 `[第X页]` 引用来源；支持命令行、FastAPI 接口（含 SSE 流式）和单页网页界面。
 
 ## 快速开始
@@ -39,6 +41,7 @@ docker compose logs -f           # 看日志
 - 直连 HuggingFace 正常时可去掉 `HF_ENDPOINT`；容器无法访问外网时无法下载 `bge-small-zh-v1.5`，需保证首次启动可访问 HF 或镜像站。
 - 模型缓存保存在 `docqa-models` 卷中，容器重启不会重新下载。
 - 健康检查：`curl http://localhost:8000/health` → `{"status":"ok","chunks":201}`。
+- 镜像约 **2.1 GB**：`pyproject.toml` 通过 `[[tool.uv.index]]` + `[tool.uv.sources]` 把 torch 固定为 PyTorch CPU 索引（`2.15.0+cpu`），避免拉取十几 GB 的 CUDA 依赖；`uv` 缓存使用 BuildKit cache mount，不写入镜像层（需 BuildKit，Docker Desktop 默认开启）。
 
 ### 测试与评估
 
@@ -46,6 +49,8 @@ docker compose logs -f           # 看日志
 uv run pytest -q          # 19 passed：test_rag 3 / test_llm 8 / test_api 8
 uv run python eval.py     # 评估集 21 题（18 正例 + 3 负例），结果写入 data/eval_report.json
 ```
+
+持续集成：`.github/workflows/ci.yml` 在每次 push / PR 到 `main` 时自动执行 `uv sync --frozen` 与 `uv run pytest -q`（测试用 dummy `DEEPSEEK_API_KEY`，不调用真实模型）。
 
 最近一次评估（2026-12-16，模型 `deepseek-flash`）：
 
@@ -105,3 +110,4 @@ config.py（pydantic-settings ← .env）   log.py（统一日志格式与降噪
 - 2026-12-16 初始化项目
 - 2026-12-16 W1–W7 完成（细节见上方进度列表）
 - 2026-12-17 W8 完成：Docker Desktop 迁至 D 盘并升级 WSL 3.0.5，构建镜像 `docqa:0.1`，容器化验证通过，补齐文档
+- 2026-12-17 后续优化：PyTorch 切换 CPU 索引 + uv cache mount，镜像 18.7 GB → 2.13 GB；新增 GitHub Actions CI（push 自动跑 pytest）；bug 修复后重建镜像并验证 `/ask` 正常
