@@ -81,7 +81,7 @@ static/index.html ── fetch/ReadableStream（POST /ask/stream，解析 SSE）
         │
         ▼
 app.py（FastAPI）── lifespan 启动加载 Retriever
-        ├── rag.py  Retriever.search()（bge-small-zh 向量 + CT/T 编号加权）
+        ├── rag.py  Retriever.search()（bge-small-zh 向量 + 中文 BM25 RRF + kind 过滤；可选 reranker）
         │           build_prompt(question, hits)
         │               └── data/index.json + data/embeddings.npy（不在 Git 中）
         └── llm.py  chat / chat_stream → DeepSeek（超时重试、LLMError、日志）
@@ -89,6 +89,17 @@ config.py（pydantic-settings ← .env）   log.py（统一日志格式与降噪
 ```
 
 核心过程：`build_index.py` 按页（块）切分、打类型标签（cover / toc / section / detail）并向量化 → 提问时对问题向量化，余弦评分（含 `CT-xxx`/`T-xxx` 编号命中 +0.5 加权），同时计算中文二元组 BM25 词面分，按问题类型过滤目录页后用 RRF 融合取 top-4 → 拼出带 `[第X页]` 标记的上下文 → 模型依据资料作答并标注来源 → `eval.py` 校验关键词与引用页码是否落在期望页。
+
+## 范围与后续
+
+当前版本定位为**单文档 RAG 问答**（内置一份 Anubis CT/T 战术库 PDF，页级索引 201 块），检索增强 A1–A3 已完成。
+
+暂不在本版本内（A4 单独迭代）：
+
+- 多 PDF 上传/入库与按文档过滤（`doc_id` 元数据）
+- 向量库替换内存 numpy 矩阵（Qdrant / pgvector）
+- 网页端文档上传与文档选择
+- 重排序默认启用（已实现可选开关，因准确率与延迟不占优默认关闭）
 
 ## 进度
 
