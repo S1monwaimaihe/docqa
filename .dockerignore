@@ -1,0 +1,27 @@
+# 本地环境与缓存
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# 版本库与文档
+.git/
+.gitignore
+README.md
+
+# 密钥与本地配置：绝不能打进镜像
+.env
+.env.*
+
+# 索引与评估产物：运行期通过 volume 挂载
+data/
+
+# 测试与开发辅助脚本：镜像里用不到
+tests/
+eval.py
+eval_set.json
+ask.py
+qa.py
+probe_pdf.py
+rag_qa.py

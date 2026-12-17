@@ -1,0 +1,25 @@
+services:
+  docqa:
+    build: .
+    image: docqa:0.1
+    container_name: docqa
+    ports:
+      - "8000:8000"
+    env_file: .env
+    environment:
+      # 容器内直连 HuggingFace 可能不通时使用镜像站；不需要可删掉
+      HF_ENDPOINT: https://hf-mirror.com
+    volumes:
+      # 索引产物在宿主机 data/（不入镜像）；模型缓存在命名卷，重启不重下
+      - ./data:/app/data
+      - docqa-models:/models
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+volumes:
+  docqa-models:

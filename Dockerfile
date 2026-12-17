@@ -1,0 +1,39 @@
+FROM python:3.12-slim
+
+# 从官方镜像拷贝 uv 二进制，避免在 slim 里用 curl 安装
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
+# torch 在 slim 上需要 OpenMP 运行时
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    HF_HOME=/models
+
+WORKDIR /app
+
+# 1) 先只拷贝依赖清单并安装：代码改动时可复用这一层缓存
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
+
+# 2) 再拷贝运行所需代码（data/ 与 .env 不进镜像，运行期挂载/注入）
+COPY app.py config.py llm.py log.py rag.py ./
+COPY static ./static
+
+# 3) 非 root 用户运行；/app/data 留给索引文件挂载，/models 缓存 HF 模型
+RUN useradd -m appuser \
+    && mkdir -p /models /app/data \
+    && chown -R appuser /app/data /models
+USER appuser
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)" || exit 1
+
+# --no-sync：不在启动时重新解析/安装依赖，直接用构建期装好的 .venv
+CMD ["uv", "run", "--no-sync", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]

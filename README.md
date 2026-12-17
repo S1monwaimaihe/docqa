@@ -1,8 +1,88 @@
-# docqa · 个人文档问答助手
+# docqa · 文档问答助手（RAG）
 
-上传文档，基于 RAG 回答提问并给出引用来源。
+上传 PDF 文档，基于检索增强问答并给出 `[第X页]` 引用来源；支持命令行、FastAPI 接口（含 SSE 流式）和单页网页界面。
+
+## 快速开始
+
+### 本地运行
+
+前置：Python 3.12+、[uv](https://docs.astral.sh/uv/)、已配置 `.env`（复制 `.env.example` 后填 `DEEPSEEK_API_KEY`、`DEEPSEEK_MODEL=deepseek-flash`）。
+
+```powershell
+uv sync                            # 安装依赖（含 pytest）
+uv run python build_index.py       # 按页切块 + 向量化，生成 data/index.json 与 data/embeddings.npy（只需一次）
+uv run uvicorn app:app --host 127.0.0.1 --port 8000
+```
+
+浏览器打开 http://127.0.0.1:8000 即可提问。
+
+### Docker 运行
+
+镜像不打包 `.env` 和 `data/`（安全 + 体积），索引与模型缓存在运行时挂载：
+
+```powershell
+docker build -t docqa:0.1 .
+
+docker run -d --name docqa -p 8000:8000 --env-file .env `
+  -e HF_ENDPOINT=https://hf-mirror.com `
+  -v "${PWD}\data:/app/data" -v docqa-models:/models docqa:0.1
+```
+
+或直接：
+
+```powershell
+docker compose up -d --build     # 启动，默认 http://localhost:8000
+docker compose down              # 停止
+docker compose logs -f           # 看日志
+```
+
+- 直连 HuggingFace 正常时可去掉 `HF_ENDPOINT`；容器无法访问外网时无法下载 `bge-small-zh-v1.5`，需保证首次启动可访问 HF 或镜像站。
+- 模型缓存保存在 `docqa-models` 卷中，容器重启不会重新下载。
+- 健康检查：`curl http://localhost:8000/health` → `{"status":"ok","chunks":201}`。
+
+### 测试与评估
+
+```powershell
+uv run pytest -q          # 19 passed：test_rag 3 / test_llm 8 / test_api 8
+uv run python eval.py     # 评估集 21 题（18 正例 + 3 负例），结果写入 data/eval_report.json
+```
+
+最近一次评估（2026-12-16，模型 `deepseek-flash`）：
+
+| 指标 | 结果 |
+|---|---|
+| 正例 / 负例通过 | 18/18、3/3 |
+| 平均延迟 | 1.28 s |
+| 平均 tokens | prompt 801 / completion 207（21 题合计 16827 / 4346） |
+| 与 W2 全文基线相比 | prompt 约 19.7k → 801（约 -96%） |
+
+## API
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/` | 单页网页界面（`static/index.html`） |
+| GET | `/health` | 健康检查，返回切块数 |
+| POST | `/ask` | `{"question": "..."}` → `{"answer": "...", "sources": [...]}` |
+| POST | `/ask/stream` | SSE 流式：`event: sources` → 多次 `data: {"delta": "..."}` → `event: done` |
+
+## 架构
+
+```
+static/index.html ── fetch/ReadableStream（POST /ask/stream，解析 SSE）
+        │
+        ▼
+app.py（FastAPI）── lifespan 启动加载 Retriever
+        ├── rag.py  Retriever.search()（bge-small-zh 向量 + CT/T 编号加权）
+        │           build_prompt(question, hits)
+        │               └── data/index.json + data/embeddings.npy（不在 Git 中）
+        └── llm.py  chat / chat_stream → DeepSeek（超时重试、LLMError、日志）
+config.py（pydantic-settings ← .env）   log.py（统一日志格式与降噪）
+```
+
+核心过程：`build_index.py` 按页（块）切分并向量化 → 提问时对问题向量化，余弦取 top-4（含 `CT-xxx`/`T-xxx` 编号命中 +0.5 加权）→ 拼出带 `[第X页]` 标记的上下文 → 模型依据资料作答并标注来源 → `eval.py` 校验关键词与引用页码是否落在期望页。
 
 ## 进度
+
 - [x] W1 环境与模型调用
   - 2026-12-16 完成：uv 环境 + ask.py 跑通 DeepSeek 调用
 - [x] W2 全文问答最小版
@@ -17,11 +97,11 @@
   - 2026-12-16 完成：static/index.html 单页（fetch 读 /ask/stream SSE，逐字渲染 + 引用来源 chip + 加载/错误提示），app.py 挂载 StaticFiles 与首页路由
 - [x] W7 测试与评估
   - 2026-12-16 完成：pytest 19 passed（test_rag 3 / test_llm 8 / test_api 8）；eval.py 评估集 21 题全过（正例 18/18、负例拒答 3/3），平均延迟 1.28s，平均 prompt 801 / completion 207 tokens；检索加 CT/T 编号加权（+0.5）
-- [ ] W8 Docker 与收尾
-
-## 快速开始
-待补
+- [x] W8 Docker 与收尾
+  - 2026-12-17 完成：Dockerfile / .dockerignore / docker-compose.yml，镜像构建并启动容器验证 `/health`、`/ask`、`/ask/stream` 与首页；README 补齐快速开始、API、架构与指标
 
 ## 进度记录
+
 - 2026-12-16 初始化项目
 - 2026-12-16 W1–W7 完成（细节见上方进度列表）
+- 2026-12-17 W8 完成：Docker Desktop 迁至 D 盘并升级 WSL 3.0.5，构建镜像 `docqa:0.1`，容器化验证通过，补齐文档
