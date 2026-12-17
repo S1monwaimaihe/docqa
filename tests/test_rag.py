@@ -90,3 +90,34 @@ def test_search_hybrid_uses_bm25_keyword_hit():
     hits = r.search("独特关键词")
     # 纯向量会把第 10 页排第一，BM25 词面命中把第 20 页拉到第一
     assert hits[0]["page"] == 20
+
+
+class FakeReranker:
+    def predict(self, pairs):
+        scores = []
+        for _, text in pairs:
+            if "目标" in text:
+                scores.append(9.5)
+            elif "次优" in text:
+                scores.append(5.0)
+            else:
+                scores.append(0.1)
+        return scores
+
+
+def test_search_reranker_reorders_candidates():
+    r = Retriever.__new__(Retriever)
+    r.chunks = [
+        {"page": 1, "text": "普通内容一", "kind": "detail"},
+        {"page": 2, "text": "普通内容二", "kind": "detail"},
+        {"page": 3, "text": "次优内容", "kind": "detail"},
+        {"page": 4, "text": "目标内容", "kind": "detail"},
+    ]
+    r.vectors = np.array([[1.0, 0.0], [0.9, 0.1], [0.5, 0.5], [0.1, 0.9]], dtype=float)
+    r.model = FakeModel()
+    r.top_k = 2
+    r.rerank_top_n = 4
+    r.reranker = FakeReranker()
+    hits = r.search("任意问题")
+    assert [h["page"] for h in hits] == [4, 3]
+    assert hits[0]["score"] == pytest.approx(9.5)

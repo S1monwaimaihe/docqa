@@ -1,18 +1,23 @@
 import json
+import logging
 import math
+import os
 import re
 from collections import Counter
 from pathlib import Path
 
 import numpy as np
 from huggingface_hub import try_to_load_from_cache
-from sentence_transformers import SentenceTransformer
+from sentence_transformers import CrossEncoder, SentenceTransformer
 
 DATA_DIR = Path("data")
 EMBED_MODEL = "BAAI/bge-small-zh-v1.5"
+RERANK_MODEL = "BAAI/bge-reranker-base"
 TOP_K = 4
+RERANK_TOP_N = 15
 ID_RE = re.compile(r"(?:CT|T)-\d{3}")
 ID_BOOST = 0.5
+logger = logging.getLogger("docqa.rag")
 # 问题里出现这些词时允许检索目录/封面等导航页，否则过滤掉 toc 避免目录页稀释结果
 CATALOG_HINTS = (
     "目录", "条目", "收录", "共有", "一共", "多少", "第一个", "首个",
@@ -51,6 +56,20 @@ class Retriever:
         cached = isinstance(try_to_load_from_cache(EMBED_MODEL, "config.json"), str)
         self.model = SentenceTransformer(EMBED_MODEL, local_files_only=cached)
         self.top_k = top_k
+        self.rerank_top_n = RERANK_TOP_N
+        self.reranker = None
+        # 默认关闭重排序：评估中纯重排序使 hit@1 0.969→0.844、MRR 0.984→0.917，且增加约 1.4s/次 CPU 延迟
+        # 需要时可设 USE_RERANKER=1 开启（模型 BAAI/bge-reranker-base）
+        use_reranker = os.environ.get("USE_RERANKER", "0").strip().lower() in ("1", "true", "on", "yes")
+        if use_reranker:
+            cached_rr = all(
+                isinstance(try_to_load_from_cache(RERANK_MODEL, f), str)
+                for f in ("config.json", "model.safetensors")
+            )
+            try:
+                self.reranker = CrossEncoder(RERANK_MODEL, local_files_only=cached_rr)
+            except Exception as exc:  # 模型缺失/网络不通时降级为混合检索，不阻断服务启动
+                logger.warning("重排序模型不可用，降级为纯混合检索: %s", exc)
 
     def _ensure_bm25(self) -> None:
         if hasattr(self, "_doc_tfs"):
@@ -121,7 +140,25 @@ class Retriever:
             if i in sparse_rank:
                 s += SPARSE_WEIGHT / (RRF_K + sparse_rank[i])
             fused[i] = s
-        order = sorted(candidates, key=lambda i: (-fused[i], -scores[i]))[: self.top_k]
+        order = sorted(candidates, key=lambda i: (-fused[i], -scores[i]))
+        reranker = getattr(self, "reranker", None)
+        if reranker is not None:
+            # 粗召回 top-N 交给 CrossEncoder 精排，再取 top_k
+            recall_n = max(self.top_k, getattr(self, "rerank_top_n", RERANK_TOP_N))
+            shortlist = order[:recall_n]
+            pairs = [(question, self.chunks[i]["text"]) for i in shortlist]
+            raw_scores = reranker.predict(pairs)
+            ranked = sorted(zip(shortlist, (float(s) for s in raw_scores)), key=lambda x: -x[1])[: self.top_k]
+            return [
+                {
+                    "page": self.chunks[i]["page"],
+                    "text": self.chunks[i]["text"],
+                    "score": round(score, 4),
+                }
+                for i, score in ranked
+            ]
+
+        order = order[: self.top_k]
         return [
             {
                 "page": self.chunks[i]["page"],

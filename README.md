@@ -46,7 +46,7 @@ docker compose logs -f           # 看日志
 ### 测试与评估
 
 ```powershell
-uv run pytest -q          # 23 passed：test_rag 7 / test_llm 8 / test_api 8
+uv run pytest -q          # 24 passed：test_rag 8 / test_llm 8 / test_api 8
 uv run python eval.py     # 评估集 38 题（32 正例 + 6 负例），结果写入 data/eval_report.json
 ```
 
@@ -62,6 +62,8 @@ uv run python eval.py     # 评估集 38 题（32 正例 + 6 负例），结果�
 | 与 W2 全文基线相比 | prompt 约 19.7k → 662（约 -97%） |
 
 检索离线对比（32 个正例，按目标页是否在 top-k）：纯向量 `hit@1 0.969 / hit@4 1.000 / MRR 0.984`；向量 + BM25 RRF `hit@1 0.969 / hit@4 1.000 / MRR 0.984`。混合检索在字面查询上把正确页从第 2 提到第 1（如「从B黑屋门口柱子跳投B外火的是哪个条目」→ 第 29 页），但在目录类问题上可能让封面页挤到第一，整体 top-4 召回不变，作为字面兜底保留。
+
+重排序实验（A3）：接入 `BAAI/bge-reranker-base`（粗召回 top-15 → 精排 top-4）；纯重排在同一评估集上 `hit@1 0.969→0.844`、`MRR 0.984→0.917`，CPU 每次检索额外约 1.4s，因此**默认关闭**（`USE_RERANKER=0`），代码与单测保留可选开关（`USE_RERANKER=1` 开启，需本地已有该模型缓存）。
 
 ## API
 
@@ -115,3 +117,4 @@ config.py（pydantic-settings ← .env）   log.py（统一日志格式与降噪
 - 2026-12-17 后续优化：PyTorch 切换 CPU 索引 + uv cache mount，镜像 18.7 GB → 2.13 GB；新增 GitHub Actions CI（push 自动跑 pytest）；bug 修复后重建镜像并验证 `/ask` 正常
 - 2026-12-17 A1 检索元数据过滤：`build_index.py` 给页块打 `kind`（cover/toc/section/detail）；事实题过滤目录页、带 `CT-xxx`/`T-xxx` 的问题只从正文页检索；prompt 明确「编号 分类 | 条目名称」格式；本地已缓存模型时强制 `local_files_only` 离线加载；测试增至 21 个；评估 18/18 + 3/3，引用收紧为正文页，平均 prompt 656 tokens
 - 2026-12-17 A2 混合检索与评估集扩充：`rag.py` 增加中文二元组 BM25 + 向量 RRF 融合（`DENSE_WEIGHT=0.6` / `SPARSE_WEIGHT=0.4`），保留元数据过滤与编号加权；`eval_set.json` 从 21 题扩到 38 题（32 正例 + 6 负例，覆盖 T 进攻方、字面查询、易混淆条目、不存在编号/地图/价格等硬负例）；测试 23 passed；评估 32/32 + 6/6，平均 prompt 662 tokens
+- 2026-12-17 A3 重排序实验：`rag.py` 支持可选 CrossEncoder 重排序（`BAAI/bge-reranker-base`，粗召回 top-15 → 精排，`USE_RERANKER` 开关，默认关闭）；离线对比纯重排使 hit@1 0.969→0.844、MRR 0.984→0.917 且增加约 1.4s/次 CPU 延迟，决定不默认启用；测试增至 24 passed；模型缓存到本地 HF 缓存
