@@ -7,17 +7,29 @@
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; background: #f5f6f8; color: #1f2328; font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
-  main { max-width: 760px; margin: 40px auto; padding: 0 16px 40px; }
+  main { max-width: 820px; margin: 40px auto; padding: 0 16px 40px; }
   h1 { font-size: 22px; margin: 0 0 6px; }
-  .sub { color: #6b7280; font-size: 14px; margin: 0 0 20px; }
+  .sub { color: #6b7280; font-size: 14px; margin: 0 0 18px; }
+  .doc-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+  .doc-bar select { min-width: 190px; max-width: 100%; padding: 10px 12px; font-size: 14px; border: 1px solid #d1d5db; border-radius: 10px; background: #fff; outline: none; }
+  .doc-bar select:focus { border-color: #2563eb; }
+  .upload-btn { display: inline-flex; align-items: center; padding: 10px 14px; font-size: 14px; border: 1px solid #d1d5db; border-radius: 10px; background: #fff; color: #1f2328; cursor: pointer; user-select: none; }
+  .upload-btn:hover { border-color: #2563eb; color: #2563eb; }
+  .upload-btn.disabled { opacity: .55; pointer-events: none; }
+  .doc-status { font-size: 12px; color: #6b7280; }
+  .doc-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 16px; }
+  .doc-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 4px 3px 10px; border-radius: 999px; background: #e5e7eb; color: #374151; font-size: 12px; max-width: 100%; }
+  .doc-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; }
+  .doc-chip button { padding: 0 7px; height: 20px; line-height: 20px; font-size: 13px; border: 0; border-radius: 999px; background: transparent; color: #6b7280; cursor: pointer; }
+  .doc-chip button:hover { background: #d1d5db; color: #b91c1c; }
   form { display: flex; gap: 8px; }
-  input { flex: 1; padding: 12px 14px; font-size: 15px; border: 1px solid #e5e7eb; border-radius: 10px; outline: none; }
-  input:focus { border-color: #2563eb; }
-  button { padding: 0 20px; font-size: 15px; border: 0; border-radius: 10px; background: #2563eb; color: #fff; cursor: pointer; }
-  button:disabled { opacity: .5; cursor: not-allowed; }
+  #question { flex: 1; padding: 12px 14px; font-size: 15px; border: 1px solid #e5e7eb; border-radius: 10px; outline: none; }
+  #question:focus { border-color: #2563eb; }
+  #ask-btn { padding: 0 20px; font-size: 15px; border: 0; border-radius: 10px; background: #2563eb; color: #fff; cursor: pointer; }
+  #ask-btn:disabled { opacity: .5; cursor: not-allowed; }
   .status { min-height: 20px; margin: 10px 0 0; font-size: 13px; color: #6b7280; }
   .sources { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-  .chip { font-size: 12px; padding: 3px 10px; border-radius: 999px; background: #eef2ff; color: #3730a3; }
+  .chip { font-size: 12px; padding: 3px 10px; border-radius: 999px; background: #eef2ff; color: #3730a3; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .answer { margin-top: 14px; padding: 18px 20px; min-height: 90px; background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; font-size: 15px; line-height: 1.75; white-space: pre-wrap; word-break: break-word; }
   .answer.streaming::after { content: "▍"; color: #9ca3af; }
   .error { color: #b91c1c; }
@@ -26,9 +38,22 @@
 <body>
 <main>
   <h1>docqa · 文档问答助手</h1>
-  <p class="sub">基于 RAG 回答提问，并给出引用页码与相似度</p>
+  <p class="sub">上传 PDF 或选择已有文档，基于 RAG 回答提问并给出引用来源</p>
+
+  <div class="doc-bar">
+    <select id="doc-select" aria-label="选择文档">
+      <option value="">全部文档</option>
+    </select>
+    <label class="upload-btn" id="upload-label" for="file-input">
+      上传 PDF
+      <input id="file-input" type="file" accept="application/pdf,.pdf" hidden>
+    </label>
+    <span id="doc-status" class="doc-status">加载文档列表…</span>
+  </div>
+  <div id="doc-chips" class="doc-chips"></div>
+
   <form id="form">
-    <input id="question" maxlength="500" placeholder="例如：T-081 这页讲了什么？" autocomplete="off">
+    <input id="question" maxlength="500" placeholder="例如：CT-001 的战术名称是什么？" autocomplete="off">
     <button id="ask-btn" type="submit">提问</button>
   </form>
   <p id="status" class="status"></p>
@@ -42,6 +67,13 @@ const btn = document.getElementById("ask-btn");
 const statusEl = document.getElementById("status");
 const sourcesEl = document.getElementById("sources");
 const answerEl = document.getElementById("answer");
+const docSelect = document.getElementById("doc-select");
+const docStatus = document.getElementById("doc-status");
+const docChips = document.getElementById("doc-chips");
+const fileInput = document.getElementById("file-input");
+const uploadLabel = document.getElementById("upload-label");
+
+let documents = [];
 
 function showError(msg) {
   answerEl.textContent = "";
@@ -50,6 +82,94 @@ function showError(msg) {
   div.textContent = "请求失败：" + msg;
   answerEl.appendChild(div);
 }
+
+async function readError(resp) {
+  let detail = "HTTP " + resp.status;
+  try {
+    const j = await resp.json();
+    if (j.detail) detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
+  } catch (_) {}
+  return detail;
+}
+
+async function loadDocuments() {
+  try {
+    const resp = await fetch("/documents");
+    if (!resp.ok) throw new Error(await readError(resp));
+    const data = await resp.json();
+    documents = data.documents || [];
+    const previous = docSelect.value;
+    docSelect.innerHTML = '<option value="">全部文档</option>';
+    for (const d of documents) {
+      const opt = document.createElement("option");
+      opt.value = d.id;
+      opt.textContent = d.filename + "（" + d.chunks + " 块）";
+      docSelect.appendChild(opt);
+    }
+    docSelect.value = documents.some((d) => d.id === previous) ? previous : "";
+    renderDocChips();
+    const totalChunks = documents.reduce((sum, d) => sum + d.chunks, 0);
+    docStatus.textContent = documents.length
+      ? documents.length + " 个文档 / " + totalChunks + " 块"
+      : "还没有文档，可点击「上传 PDF」";
+  } catch (err) {
+    docStatus.textContent = "文档列表加载失败：" + err.message;
+  }
+}
+
+function renderDocChips() {
+  docChips.innerHTML = "";
+  for (const d of documents) {
+    const chip = document.createElement("span");
+    chip.className = "doc-chip";
+    const name = document.createElement("span");
+    name.textContent = d.filename;
+    name.title = d.filename + " · ID " + d.id;
+    const del = document.createElement("button");
+    del.type = "button";
+    del.textContent = "×";
+    del.title = "删除文档";
+    del.addEventListener("click", () => deleteDocument(d));
+    chip.appendChild(name);
+    chip.appendChild(del);
+    docChips.appendChild(chip);
+  }
+}
+
+async function deleteDocument(doc) {
+  if (!confirm('删除文档 "' + doc.filename + '" 及其索引？')) return;
+  docStatus.textContent = "删除中…";
+  try {
+    const resp = await fetch("/documents/" + encodeURIComponent(doc.id), { method: "DELETE" });
+    if (!resp.ok && resp.status !== 204) throw new Error(await readError(resp));
+    await loadDocuments();
+    docStatus.textContent = "已删除 " + doc.filename;
+  } catch (err) {
+    docStatus.textContent = "删除失败：" + err.message;
+  }
+}
+
+fileInput.addEventListener("change", async () => {
+  const file = fileInput.files && fileInput.files[0];
+  if (!file) return;
+  uploadLabel.classList.add("disabled");
+  docStatus.textContent = "正在解析并建立索引：" + file.name + "（可能需要几十秒）…";
+  try {
+    const fd = new FormData();
+    fd.append("file", file);
+    const resp = await fetch("/documents", { method: "POST", body: fd });
+    if (!resp.ok) throw new Error(await readError(resp));
+    const doc = await resp.json();
+    await loadDocuments();
+    docSelect.value = doc.id;
+    docStatus.textContent = "已上传 " + doc.filename + "：" + doc.pages + " 页 / " + doc.chunks + " 块";
+  } catch (err) {
+    docStatus.textContent = "上传失败：" + err.message;
+  } finally {
+    uploadLabel.classList.remove("disabled");
+    fileInput.value = "";
+  }
+});
 
 form.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -62,20 +182,16 @@ form.addEventListener("submit", async (e) => {
   answerEl.textContent = "";
   answerEl.classList.add("streaming");
 
+  const payload = { question };
+  if (docSelect.value) payload.doc_id = docSelect.value;
+
   try {
     const resp = await fetch("/ask/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ question }),
+      body: JSON.stringify(payload),
     });
-    if (!resp.ok) {
-      let detail = "HTTP " + resp.status;
-      try {
-        const j = await resp.json();
-        if (j.detail) detail = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail);
-      } catch (_) {}
-      throw new Error(detail);
-    }
+    if (!resp.ok) throw new Error(await readError(resp));
 
     const reader = resp.body.getReader();
     const decoder = new TextDecoder("utf-8");
@@ -95,7 +211,9 @@ form.addEventListener("submit", async (e) => {
         for (const s of JSON.parse(raw)) {
           const chip = document.createElement("span");
           chip.className = "chip";
-          chip.textContent = "第" + s.page + "页 · " + Number(s.score).toFixed(3);
+          const prefix = s.filename ? s.filename + " · " : "";
+          chip.textContent = prefix + "第" + s.page + "页 · " + Number(s.score).toFixed(3);
+          chip.title = chip.textContent;
           sourcesEl.appendChild(chip);
         }
       } else if (event === "error") {
@@ -134,6 +252,8 @@ form.addEventListener("submit", async (e) => {
     answerEl.classList.remove("streaming");
   }
 });
+
+loadDocuments();
 </script>
 </body>
 </html>

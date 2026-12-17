@@ -1,19 +1,19 @@
-import json
 import logging
 import math
 import os
 import re
 from collections import Counter
-from pathlib import Path
 
 import numpy as np
 from huggingface_hub import try_to_load_from_cache
 from sentence_transformers import CrossEncoder, SentenceTransformer
 
-DATA_DIR = Path("data")
+from store import DocumentStore
+
 EMBED_MODEL = "BAAI/bge-small-zh-v1.5"
 RERANK_MODEL = "BAAI/bge-reranker-base"
 TOP_K = 4
+DENSE_TOP_N = 20
 RERANK_TOP_N = 15
 ID_RE = re.compile(r"(?:CT|T)-\d{3}")
 ID_BOOST = 0.5
@@ -46,16 +46,14 @@ def tokenize(text: str) -> list[str]:
 
 
 class Retriever:
-    def __init__(self, data_dir: Path = DATA_DIR, top_k: int = TOP_K) -> None:
-        index_file = data_dir / "index.json"
-        if not index_file.exists():
-            raise FileNotFoundError(f"缺少索引 {index_file}，请先运行 uv run python build_index.py")
-        self.chunks = json.loads(index_file.read_text(encoding="utf-8"))
-        self.vectors = np.load(data_dir / "embeddings.npy")
+    def __init__(self, store: DocumentStore | None = None, top_k: int = TOP_K) -> None:
+        self.store = store or DocumentStore()
+        self.store.ensure_collection()
         # 本地已有模型缓存时强制离线加载，避免 transformers 访问 HuggingFace 检查模板导致超时
         cached = isinstance(try_to_load_from_cache(EMBED_MODEL, "config.json"), str)
         self.model = SentenceTransformer(EMBED_MODEL, local_files_only=cached)
         self.top_k = top_k
+        self.dense_top_n = DENSE_TOP_N
         self.rerank_top_n = RERANK_TOP_N
         self.reranker = None
         # 默认关闭重排序：评估中纯重排序使 hit@1 0.969→0.844、MRR 0.984→0.917，且增加约 1.4s/次 CPU 延迟
@@ -70,6 +68,15 @@ class Retriever:
                 self.reranker = CrossEncoder(RERANK_MODEL, local_files_only=cached_rr)
             except Exception as exc:  # 模型缺失/网络不通时降级为混合检索，不阻断服务启动
                 logger.warning("重排序模型不可用，降级为纯混合检索: %s", exc)
+        self.refresh()
+
+    def refresh(self) -> None:
+        """从向量库重新加载块列表并重建 BM25 索引（上传/删除文档后调用）。"""
+        self.chunks = self.store.scroll_chunks()
+        self._chunk_by_id = {c["id"]: c for c in self.chunks}
+        for attr in ("_doc_tfs", "_doc_lens", "_df", "_avgdl"):
+            if hasattr(self, attr):
+                delattr(self, attr)
 
     def _ensure_bm25(self) -> None:
         if hasattr(self, "_doc_tfs"):
@@ -106,74 +113,127 @@ class Retriever:
                     scores[i] += idf * f * (BM25_K1 + 1) / denom
         return scores
 
-    def search(self, question: str) -> list[dict]:
+    def search(self, question: str, doc_id: str | None = None) -> list[dict]:
         qv = self.model.encode([question], normalize_embeddings=True)[0]
-        scores = (self.vectors @ qv).astype(float)
-
         ids = set(ID_RE.findall(question.upper()))
-        if ids:
-            for i, chunk in enumerate(self.chunks):
-                text = chunk["text"].upper()
-                if any(code in text for code in ids):
-                    scores[i] += ID_BOOST
-
-        # 元数据过滤：非目录类问题排除目录页；带编号的事实题只从正文页检索
         allow_catalog = any(h in question for h in CATALOG_HINTS)
-        if allow_catalog:
-            candidates = list(range(len(self.chunks)))
-        elif ids:
-            candidates = [i for i, c in enumerate(self.chunks) if c.get("kind", "detail") == "detail"]
-        else:
-            candidates = [i for i, c in enumerate(self.chunks) if c.get("kind", "detail") != "toc"]
-        if not candidates:
-            return []
+        include_kinds: list[str] | None = None
+        exclude_kinds: list[str] | None = None
+        if not allow_catalog:
+            if ids:
+                include_kinds = ["detail"]
+            else:
+                exclude_kinds = ["toc"]
+        dense_top_n = getattr(self, "dense_top_n", DENSE_TOP_N)
 
-        # RRF 融合：向量排名 + BM25 排名（BM25 只给有词面命中的块贡献分数）
-        dense_order = sorted(candidates, key=lambda i: -scores[i])
-        dense_rank = {i: r + 1 for r, i in enumerate(dense_order)}
+        # 1) Qdrant 向量召回（带 doc_id / kind 元数据过滤）
+        dense_hits = self.store.search_dense(
+            qv,
+            limit=dense_top_n,
+            doc_id=doc_id,
+            kinds=include_kinds,
+            exclude_kinds=exclude_kinds,
+        )
+        base_dense: dict[str, float] = {h["id"]: h["score"] for h in dense_hits}
+        payloads: dict[str, dict] = {h["id"]: h.get("payload", {}) for h in dense_hits}
+
+        # 2) 编号命中：额外做 codes 过滤检索，命中块 +0.5 加权
+        boost_ids: set[str] = set()
+        if ids:
+            id_hits = self.store.search_dense(
+                qv,
+                limit=10,
+                doc_id=doc_id,
+                kinds=include_kinds,
+                exclude_kinds=exclude_kinds,
+                codes=sorted(ids),
+            )
+            for h in id_hits:
+                cid = h["id"]
+                base_dense.setdefault(cid, h["score"])
+                payloads.setdefault(cid, h.get("payload", {}))
+                boost_ids.add(cid)
+        dense_scores = {cid: base_dense[cid] + (ID_BOOST if cid in boost_ids else 0.0) for cid in base_dense}
+        dense_order = sorted(dense_scores, key=lambda cid: -dense_scores[cid])
+        dense_rank = {cid: r + 1 for r, cid in enumerate(dense_order)}
+
+        # 3) BM25 词面召回（在同样过滤条件的内存块上计算）
         bm25 = self._bm25_scores(question)
-        sparse_order = sorted((i for i in candidates if bm25[i] > 0), key=lambda i: -bm25[i])
-        sparse_rank = {i: r + 1 for r, i in enumerate(sparse_order)}
-        fused: dict[int, float] = {}
-        for i in candidates:
-            s = DENSE_WEIGHT / (RRF_K + dense_rank[i])
-            if i in sparse_rank:
-                s += SPARSE_WEIGHT / (RRF_K + sparse_rank[i])
-            fused[i] = s
-        order = sorted(candidates, key=lambda i: (-fused[i], -scores[i]))
+        eligible: list[int] = []
+        for i, chunk in enumerate(self.chunks):
+            if doc_id and chunk.get("doc_id") != doc_id:
+                continue
+            kind = chunk.get("kind", "detail")
+            if include_kinds and kind not in include_kinds:
+                continue
+            if exclude_kinds and kind in exclude_kinds:
+                continue
+            eligible.append(i)
+        sparse_order = sorted((i for i in eligible if bm25[i] > 0), key=lambda i: -bm25[i])[:dense_top_n]
+        sparse_rank = {self.chunks[i]["id"]: r + 1 for r, i in enumerate(sparse_order)}
+
+        chunk_map = getattr(self, "_chunk_by_id", None)
+        if not chunk_map:
+            chunk_map = {c["id"]: c for c in self.chunks if "id" in c}
+
+        def meta(cid: str) -> dict:
+            chunk = chunk_map.get(cid)
+            if chunk is not None:
+                return chunk
+            pl = payloads.get(cid, {})
+            return {
+                "id": cid,
+                "doc_id": pl.get("doc_id", ""),
+                "filename": pl.get("filename", ""),
+                "page": pl.get("page", 0),
+                "kind": pl.get("kind", "detail"),
+                "text": pl.get("text", ""),
+                "codes": pl.get("codes", []),
+            }
+
+        # 4) RRF 融合：向量排名 + BM25 排名（BM25 只给有词面命中的块贡献分数）
+        fused: dict[str, float] = {}
+        for cid in set(dense_rank) | set(sparse_rank):
+            score = DENSE_WEIGHT / (RRF_K + dense_rank[cid]) if cid in dense_rank else 0.0
+            if cid in sparse_rank:
+                score += SPARSE_WEIGHT / (RRF_K + sparse_rank[cid])
+            fused[cid] = score
+        order = sorted(fused, key=lambda cid: (-fused[cid], -dense_scores.get(cid, -1e9)))
+
+        def make_hit(cid: str, score: float) -> dict:
+            c = meta(cid)
+            return {
+                "page": c.get("page", 0),
+                "text": c.get("text", ""),
+                "score": round(float(score), 4),
+                "doc_id": c.get("doc_id", ""),
+                "filename": c.get("filename", ""),
+            }
+
         reranker = getattr(self, "reranker", None)
         if reranker is not None:
             # 粗召回 top-N 交给 CrossEncoder 精排，再取 top_k
             recall_n = max(self.top_k, getattr(self, "rerank_top_n", RERANK_TOP_N))
             shortlist = order[:recall_n]
-            pairs = [(question, self.chunks[i]["text"]) for i in shortlist]
+            pairs = [(question, meta(cid).get("text", "")) for cid in shortlist]
             raw_scores = reranker.predict(pairs)
             ranked = sorted(zip(shortlist, (float(s) for s in raw_scores)), key=lambda x: -x[1])[: self.top_k]
-            return [
-                {
-                    "page": self.chunks[i]["page"],
-                    "text": self.chunks[i]["text"],
-                    "score": round(score, 4),
-                }
-                for i, score in ranked
-            ]
+            return [make_hit(cid, score) for cid, score in ranked]
 
-        order = order[: self.top_k]
-        return [
-            {
-                "page": self.chunks[i]["page"],
-                "text": self.chunks[i]["text"],
-                "score": round(float(scores[i]), 4),
-            }
-            for i in order
-        ]
+        return [make_hit(cid, dense_scores.get(cid, 0.0)) for cid in order[: self.top_k]]
+
+
+def source_label(hit: dict) -> str:
+    filename = hit.get("filename")
+    return f"[{filename} 第{hit['page']}页]" if filename else f"[第{hit['page']}页]"
 
 
 def build_prompt(question: str, hits: list[dict]) -> str:
-    context = "\n\n".join(f"[第{h['page']}页]\n{h['text']}" for h in hits)
+    context = "\n\n".join(f"{source_label(h)}\n{h['text']}" for h in hits)
     return (
         "你是文档问答助手。请只根据下面检索到的资料回答问题；资料里没有就回答“资料中没有提到”，不要编造。"
-        "能在资料中找到答案时，在末尾用 [第X页] 标出处；若资料中没有答案，只回答“资料中没有提到”，不要标页码、不要引用检索页。\n"
+        "能在资料中找到答案时，在末尾用 [文件名 第X页] 标出处（文件名取资料块标题中的名称）；"
+        "若资料中没有答案，只回答“资料中没有提到”，不要标页码、不要引用检索页。\n"
         "资料中的条目页首行格式通常是「编号 分类 | 条目名称」，竖线 | 后的完整文字才是该条目的名称"
         "（可能包含战队名、括号说明和 -数字 后缀，如 CT-001 手枪局 | Navi清A外-41、CT-040 小区防守架构 / B区架构 | C9 B双柱架构(一晃一藏)）。"
         "问“名称/叫什么/是什么条目/展示什么内容”时，请完整照抄竖线后的条目名称，不要把前面的分类（如 手枪局、B区架构、非预瞄&穿点&双架三架runboost）当作名称。\n\n"

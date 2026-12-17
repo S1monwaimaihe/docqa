@@ -9,16 +9,63 @@ class FakeModel:
         return np.array([[1.0, 0.0]], dtype=float)
 
 
-def make_retriever() -> Retriever:
+class FakeStore:
+    def __init__(self, hits):
+        self.hits = hits
+
+    def search_dense(self, query_vector, limit=20, doc_id=None, kinds=None, exclude_kinds=None, codes=None):
+        out = []
+        for h in self.hits:
+            pl = h["payload"]
+            if doc_id and pl.get("doc_id") != doc_id:
+                continue
+            if kinds and pl.get("kind", "detail") not in kinds:
+                continue
+            if exclude_kinds and pl.get("kind", "detail") in exclude_kinds:
+                continue
+            if codes and not (set(pl.get("codes", [])) & set(codes)):
+                continue
+            out.append(h)
+        out.sort(key=lambda h: -h["score"])
+        return out[:limit]
+
+
+def make_hit(pid, page, text, score, kind="detail", doc_id="anubis", filename="anubis.pdf", codes=None):
+    return {
+        "id": pid,
+        "score": score,
+        "payload": {
+            "doc_id": doc_id,
+            "filename": filename,
+            "page": page,
+            "kind": kind,
+            "text": text,
+            "codes": codes or [],
+        },
+    }
+
+
+def make_retriever(hits, top_k=2) -> Retriever:
     r = Retriever.__new__(Retriever)
     r.chunks = [
-        {"page": 2, "text": "CT-001 Navi 清 A 外"},
-        {"page": 201, "text": "T-081 非预瞄位 原站战术图 2/2"},
-        {"page": 50, "text": "donk 进攻方 战术"},
+        {
+            "id": h["id"],
+            "doc_id": h["payload"].get("doc_id", ""),
+            "filename": h["payload"].get("filename", ""),
+            "page": h["payload"]["page"],
+            "kind": h["payload"].get("kind", "detail"),
+            "text": h["payload"]["text"],
+            "codes": h["payload"].get("codes", []),
+        }
+        for h in hits
     ]
-    r.vectors = np.array([[1.0, 0.0], [0.6, 0.8], [0.0, 1.0]], dtype=float)
+    r._chunk_by_id = {c["id"]: c for c in r.chunks}
+    r.store = FakeStore(hits)
     r.model = FakeModel()
-    r.top_k = 2
+    r.top_k = top_k
+    r.dense_top_n = 20
+    r.rerank_top_n = 15
+    r.reranker = None
     return r
 
 
@@ -31,45 +78,63 @@ def test_build_prompt_contains_context_and_question():
     assert "资料中没有提到" in prompt
 
 
+def test_build_prompt_with_filename():
+    hits = [{"page": 7, "text": "CT-001 手枪局 | Navi清A外-41", "score": 0.9, "filename": "book.pdf"}]
+    prompt = build_prompt("CT-001 是什么？", hits)
+    assert "[book.pdf 第7页]" in prompt
+
+
 def test_search_returns_top_k_sorted_by_score():
-    r = make_retriever()
-    hits = r.search("任意问题")
-    assert [h["page"] for h in hits] == [2, 201]
-    assert hits[0]["score"] == pytest.approx(1.0)
-    assert len(hits) == 2
+    hits = [
+        make_hit("p2", 2, "CT-001 Navi 清 A 外", 1.0),
+        make_hit("p201", 201, "T-081 非预瞄位 原站战术图 2/2", 0.6),
+        make_hit("p50", 50, "donk 进攻方 战术", 0.0),
+    ]
+    r = make_retriever(hits, top_k=2)
+    got = r.search("任意问题")
+    assert [h["page"] for h in got] == [2, 201]
+    assert got[0]["score"] == pytest.approx(1.0)
+    assert len(got) == 2
 
 
 def test_search_returns_float_scores():
-    r = make_retriever()
-    hits = r.search("任意问题")
-    assert all(isinstance(h["score"], float) for h in hits)
-
-
-def make_retriever_with_kinds() -> Retriever:
-    r = Retriever.__new__(Retriever)
-    r.chunks = [
-        {"page": 2, "text": "战术目录 CT-001 Navi清A外 7", "kind": "toc"},
-        {"page": 7, "text": "CT-001 手枪局 Navi清A外-41", "kind": "detail"},
-        {"page": 9, "text": "CT-003 手枪局 G2重B-401", "kind": "detail"},
-    ]
-    r.vectors = np.array([[1.0, 0.0], [0.6, 0.4], [0.2, 0.8]], dtype=float)
-    r.model = FakeModel()
-    r.top_k = 2
-    return r
+    r = make_retriever([make_hit("p2", 2, "CT-001 Navi", 1.0), make_hit("p3", 3, "其他内容", 0.2)])
+    got = r.search("任意问题")
+    assert all(isinstance(h["score"], float) for h in got)
 
 
 def test_search_excludes_toc_for_id_question():
-    r = make_retriever_with_kinds()
-    hits = r.search("CT-001 的战术名称是什么？")
-    pages = [h["page"] for h in hits]
+    hits = [
+        make_hit("p2", 2, "战术目录 CT-001 Navi清A外 7", 1.0, kind="toc", codes=["CT-001"]),
+        make_hit("p7", 7, "CT-001 手枪局 Navi清A外-41", 0.6, codes=["CT-001"]),
+        make_hit("p9", 9, "CT-003 手枪局 G2重B-401", 0.2, codes=["CT-003"]),
+    ]
+    r = make_retriever(hits, top_k=2)
+    got = r.search("CT-001 的战术名称是什么？")
+    pages = [h["page"] for h in got]
     assert 7 in pages
     assert 2 not in pages  # 目录页被元数据过滤掉
 
 
 def test_search_keeps_toc_for_catalog_question():
-    r = make_retriever_with_kinds()
-    hits = r.search("战术目录里 CT-001 在第几页？")
-    assert hits[0]["page"] == 2
+    hits = [
+        make_hit("p2", 2, "战术目录 CT-001 Navi清A外 7", 1.0, kind="toc", codes=["CT-001"]),
+        make_hit("p7", 7, "CT-001 手枪局 Navi清A外-41", 0.6, codes=["CT-001"]),
+    ]
+    r = make_retriever(hits, top_k=2)
+    got = r.search("战术目录里 CT-001 在第几页？")
+    assert got[0]["page"] == 2
+
+
+def test_search_filters_by_doc_id_and_returns_source_fields():
+    hits = [
+        make_hit("a1", 7, "CT-001 文档A", 1.0, doc_id="doc-a", filename="a.pdf", codes=["CT-001"]),
+        make_hit("b1", 7, "CT-001 文档B", 0.9, doc_id="doc-b", filename="b.pdf", codes=["CT-001"]),
+    ]
+    r = make_retriever(hits, top_k=2)
+    got = r.search("CT-001 的战术名称是什么？", doc_id="doc-b")
+    assert [h["doc_id"] for h in got] == ["doc-b"]
+    assert got[0]["filename"] == "b.pdf"
 
 
 def test_tokenize_chinese_bigrams_and_ascii():
@@ -79,17 +144,14 @@ def test_tokenize_chinese_bigrams_and_ascii():
 
 
 def test_search_hybrid_uses_bm25_keyword_hit():
-    r = Retriever.__new__(Retriever)
-    r.chunks = [
-        {"page": 10, "text": "这是一段完全无关的占位文字", "kind": "detail"},
-        {"page": 20, "text": "这里出现了独特关键词的条目", "kind": "detail"},
+    hits = [
+        make_hit("p10", 10, "这是一段完全无关的占位文字", 1.0),
+        make_hit("p20", 20, "这里出现了独特关键词的条目", 0.1),
     ]
-    r.vectors = np.array([[1.0, 0.0], [0.1, 0.9]], dtype=float)
-    r.model = FakeModel()
-    r.top_k = 1
-    hits = r.search("独特关键词")
+    r = make_retriever(hits, top_k=1)
+    got = r.search("独特关键词")
     # 纯向量会把第 10 页排第一，BM25 词面命中把第 20 页拉到第一
-    assert hits[0]["page"] == 20
+    assert got[0]["page"] == 20
 
 
 class FakeReranker:
@@ -106,18 +168,15 @@ class FakeReranker:
 
 
 def test_search_reranker_reorders_candidates():
-    r = Retriever.__new__(Retriever)
-    r.chunks = [
-        {"page": 1, "text": "普通内容一", "kind": "detail"},
-        {"page": 2, "text": "普通内容二", "kind": "detail"},
-        {"page": 3, "text": "次优内容", "kind": "detail"},
-        {"page": 4, "text": "目标内容", "kind": "detail"},
+    hits = [
+        make_hit("p1", 1, "普通内容一", 1.0),
+        make_hit("p2", 2, "普通内容二", 0.9),
+        make_hit("p3", 3, "次优内容", 0.5),
+        make_hit("p4", 4, "目标内容", 0.1),
     ]
-    r.vectors = np.array([[1.0, 0.0], [0.9, 0.1], [0.5, 0.5], [0.1, 0.9]], dtype=float)
-    r.model = FakeModel()
-    r.top_k = 2
+    r = make_retriever(hits, top_k=2)
     r.rerank_top_n = 4
     r.reranker = FakeReranker()
-    hits = r.search("任意问题")
-    assert [h["page"] for h in hits] == [4, 3]
-    assert hits[0]["score"] == pytest.approx(9.5)
+    got = r.search("任意问题")
+    assert [h["page"] for h in got] == [4, 3]
+    assert got[0]["score"] == pytest.approx(9.5)

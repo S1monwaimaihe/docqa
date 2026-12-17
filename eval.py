@@ -4,12 +4,34 @@ import re
 import time
 from pathlib import Path
 
+from ingest import ingest_pdf
 from llm import chat
 from log import setup_logging
 from rag import Retriever, build_prompt
 
 EVAL_SET = Path("eval_set.json")
 REPORT = Path("data/eval_report.json")
+FIXTURE_DOCS = {"orion": Path("fixtures/orion.pdf")}
+
+
+def ensure_fixture_docs(retriever: Retriever, items: list[dict]) -> None:
+    needed = {it.get("doc_id", "anubis") for it in items}
+    changed = False
+    for doc_id in sorted(needed):
+        pdf = FIXTURE_DOCS.get(doc_id)
+        if pdf and pdf.exists() and retriever.store.get_document(doc_id) is None:
+            ingest_pdf(
+                pdf.read_bytes(),
+                pdf.name,
+                doc_id,
+                retriever.store,
+                retriever.model,
+                save_file=False,
+                replace=True,
+            )
+            changed = True
+    if changed:
+        retriever.refresh()
 
 
 class TokenCounter(logging.Handler):
@@ -46,13 +68,15 @@ def main() -> None:
     setup_logging()
     items = json.loads(EVAL_SET.read_text(encoding="utf-8"))
     retriever = Retriever()
+    ensure_fixture_docs(retriever, items)
     counter = TokenCounter()
     logging.getLogger("docqa.llm").addHandler(counter)
 
     results = []
     for it in items:
+        doc_id = it.get("doc_id", "anubis")
         t0 = time.perf_counter()
-        hits = retriever.search(it["question"])
+        hits = retriever.search(it["question"], doc_id=doc_id)
         answer = chat(build_prompt(it["question"], hits))
         elapsed = time.perf_counter() - t0
         pages = cited_pages(answer)
@@ -70,7 +94,7 @@ def main() -> None:
             ok_flag = kw_ok and cite_ok
             detail = f"关键{'✓' if kw_ok else '✗'} 引用{'✓' if cite_ok else '✗'}"
 
-        results.append({"id": it["id"], "type": it["type"], "question": it["question"],
+        results.append({"id": it["id"], "type": it["type"], "doc_id": doc_id, "question": it["question"],
                         "passed": ok_flag, "detail": detail, "cited_pages": sorted(pages),
                         "latency_s": round(elapsed, 2), "answer": answer})
         print(f"[{it['id']}] {'PASS' if ok_flag else 'FAIL'}  {detail}  引用={sorted(pages)}  {elapsed:.2f}s", flush=True)
