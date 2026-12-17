@@ -43,3 +43,30 @@ def test_search_returns_float_scores():
     r = make_retriever()
     hits = r.search("任意问题")
     assert all(isinstance(h["score"], float) for h in hits)
+
+
+def make_retriever_with_kinds() -> Retriever:
+    r = Retriever.__new__(Retriever)
+    r.chunks = [
+        {"page": 2, "text": "战术目录 CT-001 Navi清A外 7", "kind": "toc"},
+        {"page": 7, "text": "CT-001 手枪局 Navi清A外-41", "kind": "detail"},
+        {"page": 9, "text": "CT-003 手枪局 G2重B-401", "kind": "detail"},
+    ]
+    r.vectors = np.array([[1.0, 0.0], [0.6, 0.4], [0.2, 0.8]], dtype=float)
+    r.model = FakeModel()
+    r.top_k = 2
+    return r
+
+
+def test_search_excludes_toc_for_id_question():
+    r = make_retriever_with_kinds()
+    hits = r.search("CT-001 的战术名称是什么？")
+    pages = [h["page"] for h in hits]
+    assert 7 in pages
+    assert 2 not in pages  # 目录页被元数据过滤掉
+
+
+def test_search_keeps_toc_for_catalog_question():
+    r = make_retriever_with_kinds()
+    hits = r.search("战术目录里 CT-001 在第几页？")
+    assert hits[0]["page"] == 2

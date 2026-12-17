@@ -52,14 +52,14 @@ uv run python eval.py     # 评估集 21 题（18 正例 + 3 负例），结果�
 
 持续集成：`.github/workflows/ci.yml` 在每次 push / PR 到 `main` 时自动执行 `uv sync --frozen` 与 `uv run pytest -q`（测试用 dummy `DEEPSEEK_API_KEY`，不调用真实模型）。
 
-最近一次评估（2026-12-16，模型 `deepseek-flash`）：
+最近一次评估（2026-12-17，模型 `deepseek-flash`）：
 
 | 指标 | 结果 |
 |---|---|
 | 正例 / 负例通过 | 18/18、3/3 |
-| 平均延迟 | 1.28 s |
-| 平均 tokens | prompt 801 / completion 207（21 题合计 16827 / 4346） |
-| 与 W2 全文基线相比 | prompt 约 19.7k → 801（约 -96%） |
+| 平均延迟 | 2.02 s |
+| 平均 tokens | prompt 656 / completion 324（21 题合计 13779 / 6807） |
+| 与 W2 全文基线相比 | prompt 约 19.7k → 656（约 -97%） |
 
 ## API
 
@@ -84,7 +84,7 @@ app.py（FastAPI）── lifespan 启动加载 Retriever
 config.py（pydantic-settings ← .env）   log.py（统一日志格式与降噪）
 ```
 
-核心过程：`build_index.py` 按页（块）切分并向量化 → 提问时对问题向量化，余弦取 top-4（含 `CT-xxx`/`T-xxx` 编号命中 +0.5 加权）→ 拼出带 `[第X页]` 标记的上下文 → 模型依据资料作答并标注来源 → `eval.py` 校验关键词与引用页码是否落在期望页。
+核心过程：`build_index.py` 按页（块）切分、打类型标签（cover / toc / section / detail）并向量化 → 提问时对问题向量化，余弦取 top-4（含 `CT-xxx`/`T-xxx` 编号命中 +0.5 加权，并按问题类型过滤目录页）→ 拼出带 `[第X页]` 标记的上下文 → 模型依据资料作答并标注来源 → `eval.py` 校验关键词与引用页码是否落在期望页。
 
 ## 进度
 
@@ -111,3 +111,4 @@ config.py（pydantic-settings ← .env）   log.py（统一日志格式与降噪
 - 2026-12-16 W1–W7 完成（细节见上方进度列表）
 - 2026-12-17 W8 完成：Docker Desktop 迁至 D 盘并升级 WSL 3.0.5，构建镜像 `docqa:0.1`，容器化验证通过，补齐文档
 - 2026-12-17 后续优化：PyTorch 切换 CPU 索引 + uv cache mount，镜像 18.7 GB → 2.13 GB；新增 GitHub Actions CI（push 自动跑 pytest）；bug 修复后重建镜像并验证 `/ask` 正常
+- 2026-12-17 A1 检索元数据过滤：`build_index.py` 给页块打 `kind`（cover/toc/section/detail）；事实题过滤目录页、带 `CT-xxx`/`T-xxx` 的问题只从正文页检索；prompt 明确「编号 分类 | 条目名称」格式；本地已缓存模型时强制 `local_files_only` 离线加载；测试增至 21 个；评估 18/18 + 3/3，引用收紧为正文页，平均 prompt 656 tokens
