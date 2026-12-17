@@ -46,8 +46,8 @@ docker compose logs -f           # 看日志
 ### 测试与评估
 
 ```powershell
-uv run pytest -q          # 19 passed：test_rag 3 / test_llm 8 / test_api 8
-uv run python eval.py     # 评估集 21 题（18 正例 + 3 负例），结果写入 data/eval_report.json
+uv run pytest -q          # 23 passed：test_rag 7 / test_llm 8 / test_api 8
+uv run python eval.py     # 评估集 38 题（32 正例 + 6 负例），结果写入 data/eval_report.json
 ```
 
 持续集成：`.github/workflows/ci.yml` 在每次 push / PR 到 `main` 时自动执行 `uv sync --frozen` 与 `uv run pytest -q`（测试用 dummy `DEEPSEEK_API_KEY`，不调用真实模型）。
@@ -56,10 +56,12 @@ uv run python eval.py     # 评估集 21 题（18 正例 + 3 负例），结果�
 
 | 指标 | 结果 |
 |---|---|
-| 正例 / 负例通过 | 18/18、3/3 |
-| 平均延迟 | 2.02 s |
-| 平均 tokens | prompt 656 / completion 324（21 题合计 13779 / 6807） |
-| 与 W2 全文基线相比 | prompt 约 19.7k → 656（约 -97%） |
+| 正例 / 负例通过 | 32/32、6/6 |
+| 平均延迟 | 2.26 s |
+| 平均 tokens | prompt 662 / completion 318（38 题合计 25142 / 12096） |
+| 与 W2 全文基线相比 | prompt 约 19.7k → 662（约 -97%） |
+
+检索离线对比（32 个正例，按目标页是否在 top-k）：纯向量 `hit@1 0.969 / hit@4 1.000 / MRR 0.984`；向量 + BM25 RRF `hit@1 0.969 / hit@4 1.000 / MRR 0.984`。混合检索在字面查询上把正确页从第 2 提到第 1（如「从B黑屋门口柱子跳投B外火的是哪个条目」→ 第 29 页），但在目录类问题上可能让封面页挤到第一，整体 top-4 召回不变，作为字面兜底保留。
 
 ## API
 
@@ -84,7 +86,7 @@ app.py（FastAPI）── lifespan 启动加载 Retriever
 config.py（pydantic-settings ← .env）   log.py（统一日志格式与降噪）
 ```
 
-核心过程：`build_index.py` 按页（块）切分、打类型标签（cover / toc / section / detail）并向量化 → 提问时对问题向量化，余弦取 top-4（含 `CT-xxx`/`T-xxx` 编号命中 +0.5 加权，并按问题类型过滤目录页）→ 拼出带 `[第X页]` 标记的上下文 → 模型依据资料作答并标注来源 → `eval.py` 校验关键词与引用页码是否落在期望页。
+核心过程：`build_index.py` 按页（块）切分、打类型标签（cover / toc / section / detail）并向量化 → 提问时对问题向量化，余弦评分（含 `CT-xxx`/`T-xxx` 编号命中 +0.5 加权），同时计算中文二元组 BM25 词面分，按问题类型过滤目录页后用 RRF 融合取 top-4 → 拼出带 `[第X页]` 标记的上下文 → 模型依据资料作答并标注来源 → `eval.py` 校验关键词与引用页码是否落在期望页。
 
 ## 进度
 
@@ -112,3 +114,4 @@ config.py（pydantic-settings ← .env）   log.py（统一日志格式与降噪
 - 2026-12-17 W8 完成：Docker Desktop 迁至 D 盘并升级 WSL 3.0.5，构建镜像 `docqa:0.1`，容器化验证通过，补齐文档
 - 2026-12-17 后续优化：PyTorch 切换 CPU 索引 + uv cache mount，镜像 18.7 GB → 2.13 GB；新增 GitHub Actions CI（push 自动跑 pytest）；bug 修复后重建镜像并验证 `/ask` 正常
 - 2026-12-17 A1 检索元数据过滤：`build_index.py` 给页块打 `kind`（cover/toc/section/detail）；事实题过滤目录页、带 `CT-xxx`/`T-xxx` 的问题只从正文页检索；prompt 明确「编号 分类 | 条目名称」格式；本地已缓存模型时强制 `local_files_only` 离线加载；测试增至 21 个；评估 18/18 + 3/3，引用收紧为正文页，平均 prompt 656 tokens
+- 2026-12-17 A2 混合检索与评估集扩充：`rag.py` 增加中文二元组 BM25 + 向量 RRF 融合（`DENSE_WEIGHT=0.6` / `SPARSE_WEIGHT=0.4`），保留元数据过滤与编号加权；`eval_set.json` 从 21 题扩到 38 题（32 正例 + 6 负例，覆盖 T 进攻方、字面查询、易混淆条目、不存在编号/地图/价格等硬负例）；测试 23 passed；评估 32/32 + 6/6，平均 prompt 662 tokens

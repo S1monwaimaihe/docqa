@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from rag import Retriever, build_prompt
+from rag import Retriever, build_prompt, tokenize
 
 
 class FakeModel:
@@ -70,3 +70,23 @@ def test_search_keeps_toc_for_catalog_question():
     r = make_retriever_with_kinds()
     hits = r.search("战术目录里 CT-001 在第几页？")
     assert hits[0]["page"] == 2
+
+
+def test_tokenize_chinese_bigrams_and_ascii():
+    tokens = tokenize("CT-001 非预瞄位")
+    assert "ct" in tokens and "001" in tokens
+    assert "非预" in tokens and "预瞄" in tokens and "瞄位" in tokens
+
+
+def test_search_hybrid_uses_bm25_keyword_hit():
+    r = Retriever.__new__(Retriever)
+    r.chunks = [
+        {"page": 10, "text": "这是一段完全无关的占位文字", "kind": "detail"},
+        {"page": 20, "text": "这里出现了独特关键词的条目", "kind": "detail"},
+    ]
+    r.vectors = np.array([[1.0, 0.0], [0.1, 0.9]], dtype=float)
+    r.model = FakeModel()
+    r.top_k = 1
+    hits = r.search("独特关键词")
+    # 纯向量会把第 10 页排第一，BM25 词面命中把第 20 页拉到第一
+    assert hits[0]["page"] == 20

@@ -1,5 +1,7 @@
 import json
+import math
 import re
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +18,26 @@ CATALOG_HINTS = (
     "目录", "条目", "收录", "共有", "一共", "多少", "第一个", "首个",
     "标题", "地图", "命名", "顺序", "清单", "总览",
 )
+# 混合检索：BM25（中文按二元组分词）+ 向量检索，RRF 融合
+TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+")
+BM25_K1 = 1.5
+BM25_B = 0.75
+RRF_K = 60
+DENSE_WEIGHT = 0.6
+SPARSE_WEIGHT = 0.4
+
+
+def tokenize(text: str) -> list[str]:
+    tokens: list[str] = []
+    for seg in TOKEN_RE.findall(text.lower()):
+        if "\u4e00" <= seg[0] <= "\u9fff":
+            if len(seg) == 1:
+                tokens.append(seg)
+            else:
+                tokens.extend(seg[i : i + 2] for i in range(len(seg) - 1))
+        else:
+            tokens.append(seg)
+    return tokens
 
 
 class Retriever:
@@ -30,6 +52,41 @@ class Retriever:
         self.model = SentenceTransformer(EMBED_MODEL, local_files_only=cached)
         self.top_k = top_k
 
+    def _ensure_bm25(self) -> None:
+        if hasattr(self, "_doc_tfs"):
+            return
+        self._doc_tfs: list[Counter] = []
+        self._doc_lens: list[int] = []
+        df: dict[str, int] = {}
+        for chunk in self.chunks:
+            tokens = tokenize(chunk["text"])
+            tf = Counter(tokens)
+            self._doc_tfs.append(tf)
+            self._doc_lens.append(len(tokens))
+            for tok in tf:
+                df[tok] = df.get(tok, 0) + 1
+        self._df = df
+        self._avgdl = sum(self._doc_lens) / max(len(self._doc_lens), 1)
+
+    def _bm25_scores(self, question: str) -> np.ndarray:
+        self._ensure_bm25()
+        n = len(self.chunks)
+        scores = np.zeros(n, dtype=float)
+        if self._avgdl == 0:
+            return scores
+        for tok in set(tokenize(question)):
+            df = self._df.get(tok, 0)
+            if df == 0:
+                continue
+            idf = math.log(1 + (n - df + 0.5) / (df + 0.5))
+            for i, tf in enumerate(self._doc_tfs):
+                f = tf.get(tok, 0)
+                if f:
+                    dl = self._doc_lens[i]
+                    denom = f + BM25_K1 * (1 - BM25_B + BM25_B * dl / self._avgdl)
+                    scores[i] += idf * f * (BM25_K1 + 1) / denom
+        return scores
+
     def search(self, question: str) -> list[dict]:
         qv = self.model.encode([question], normalize_embeddings=True)[0]
         scores = (self.vectors @ qv).astype(float)
@@ -43,14 +100,28 @@ class Retriever:
 
         # 元数据过滤：非目录类问题排除目录页；带编号的事实题只从正文页检索
         allow_catalog = any(h in question for h in CATALOG_HINTS)
-        if not allow_catalog:
-            if ids:
-                mask = [c.get("kind", "detail") == "detail" for c in self.chunks]
-            else:
-                mask = [c.get("kind", "detail") != "toc" for c in self.chunks]
-            scores = np.where(np.array(mask, dtype=bool), scores, -1e9)
+        if allow_catalog:
+            candidates = list(range(len(self.chunks)))
+        elif ids:
+            candidates = [i for i, c in enumerate(self.chunks) if c.get("kind", "detail") == "detail"]
+        else:
+            candidates = [i for i, c in enumerate(self.chunks) if c.get("kind", "detail") != "toc"]
+        if not candidates:
+            return []
 
-        order = np.argsort(-scores)[: self.top_k]
+        # RRF 融合：向量排名 + BM25 排名（BM25 只给有词面命中的块贡献分数）
+        dense_order = sorted(candidates, key=lambda i: -scores[i])
+        dense_rank = {i: r + 1 for r, i in enumerate(dense_order)}
+        bm25 = self._bm25_scores(question)
+        sparse_order = sorted((i for i in candidates if bm25[i] > 0), key=lambda i: -bm25[i])
+        sparse_rank = {i: r + 1 for r, i in enumerate(sparse_order)}
+        fused: dict[int, float] = {}
+        for i in candidates:
+            s = DENSE_WEIGHT / (RRF_K + dense_rank[i])
+            if i in sparse_rank:
+                s += SPARSE_WEIGHT / (RRF_K + sparse_rank[i])
+            fused[i] = s
+        order = sorted(candidates, key=lambda i: (-fused[i], -scores[i]))[: self.top_k]
         return [
             {
                 "page": self.chunks[i]["page"],
