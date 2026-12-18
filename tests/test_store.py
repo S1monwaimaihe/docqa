@@ -174,6 +174,37 @@ def test_payload_index_failure_is_logged_not_swallowed(monkeypatch, caplog):
     assert "doc_id" in caplog.text and "page" in caplog.text
 
 
+def test_store_entries_excluded_by_default_and_deleted():
+    from entries import group_entries
+
+    store = make_store()
+    doc = {"id": "d1", "filename": "a.pdf", "sha256": "s1", "pages": 2, "chunks": 2, "created_at": "t1"}
+    chunks = [
+        {"page": 13, "text": "CT-007 第一时间清点 / C9 中出\n中路展开", "kind": "detail", "codes": ["CT-007"]},
+        {"page": 14, "text": "CT-007 第一时间清点 / C9 中出\n续", "kind": "detail", "codes": ["CT-007"]},
+    ]
+    store.upsert_document(doc, chunks, np.eye(512)[:2])
+    entries = group_entries(chunks)
+    assert len(entries) == 1
+    assert store.upsert_entries(doc, entries, np.eye(512)[:1]) == 1
+
+    pages_only = store.scroll_chunks()
+    assert len(pages_only) == 2 and all(c["kind"] == "detail" for c in pages_only)
+    all_chunks = store.scroll_chunks(include_entries=True)
+    assert len(all_chunks) == 3
+    entry = [c for c in all_chunks if c["kind"] == "entry"][0]
+    assert entry["pages"] == [13, 14]
+    assert entry["entry_code"] == "CT-007"
+    assert entry["page_texts"]["14"].startswith("CT-007")
+
+    store.delete_entries("d1")
+    assert len(store.scroll_chunks(include_entries=True)) == 2
+    # 删除文档也会清掉其条目块
+    store.upsert_entries(doc, entries, np.eye(512)[:1])
+    assert store.delete_document("d1") is True
+    assert store.scroll_chunks(include_entries=True) == []
+
+
 def test_store_close_is_safe_to_call_twice():
     store = make_store()
     store.close()

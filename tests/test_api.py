@@ -229,6 +229,8 @@ def test_documents_upload_list_ask_delete(doc_client, tmp_path, monkeypatch):
     assert "CT-001" in src["excerpt"]
     assert src["score"] == src["fusion_score"] and src["rerank_score"] is None
     assert src["vector_score"] >= 1.0
+    assert src["pages"] == [1] and src["entry_code"] == "CT-001"
+    assert src["entry_title"].startswith("CT-001")
     full_text = "CT-001 Pistol Navi clear A"
     assert src["excerpt"] == full_text[src["excerpt_start"] : src["excerpt_end"]]
 

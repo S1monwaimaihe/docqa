@@ -30,35 +30,37 @@ class FakeStore:
         return out[:limit]
 
 
-def make_hit(pid, page, text, score, kind="detail", doc_id="anubis", filename="anubis.pdf", codes=None):
-    return {
-        "id": pid,
-        "score": score,
-        "payload": {
-            "doc_id": doc_id,
-            "filename": filename,
-            "page": page,
-            "kind": kind,
-            "text": text,
-            "codes": codes or [],
-        },
+def make_hit(pid, page, text, score, kind="detail", doc_id="anubis", filename="anubis.pdf", codes=None, **extra):
+    payload = {
+        "doc_id": doc_id,
+        "filename": filename,
+        "page": page,
+        "kind": kind,
+        "text": text,
+        "codes": codes or [],
     }
+    payload.update(extra)
+    return {"id": pid, "score": score, "payload": payload}
 
 
 def make_retriever(hits, top_k=2) -> Retriever:
     r = Retriever.__new__(Retriever)
-    r.chunks = [
-        {
+    r.chunks = []
+    for h in hits:
+        pl = h["payload"]
+        chunk = {
             "id": h["id"],
-            "doc_id": h["payload"].get("doc_id", ""),
-            "filename": h["payload"].get("filename", ""),
-            "page": h["payload"]["page"],
-            "kind": h["payload"].get("kind", "detail"),
-            "text": h["payload"]["text"],
-            "codes": h["payload"].get("codes", []),
+            "doc_id": pl.get("doc_id", ""),
+            "filename": pl.get("filename", ""),
+            "page": pl["page"],
+            "kind": pl.get("kind", "detail"),
+            "text": pl["text"],
+            "codes": pl.get("codes", []),
         }
-        for h in hits
-    ]
+        for key in ("pages", "page_texts", "entry_code", "entry_title"):
+            if key in pl:
+                chunk[key] = pl[key]
+        r.chunks.append(chunk)
     r._chunk_by_id = {c["id"]: c for c in r.chunks}
     r.store = FakeStore(hits)
     r.model = FakeModel()
@@ -99,6 +101,40 @@ def test_refresh_failure_keeps_previous_state():
     r.store = old
     assert [h["page"] for h in r.search("任意问题")] == [7]
     assert r._guard() is r._state_lock
+
+
+
+def test_entry_chunk_preferred_and_multi_page_excerpt():
+    entry_text = (
+        "[第13页]\nCT-007 第一时间清点 / 中路 / C9 中出(丢桥烟)-131\n"
+        "中路展开时，B门同步行动。\n"
+        "[第14页]\nCT-007 第一时间清点 / 中路 / C9 中出(丢桥烟)-131\n续\n原站战术图 2 / 3"
+    )
+    hits = [
+        make_hit(
+            "e-ct007", 13, entry_text, 0.8, kind="entry", codes=["CT-007"],
+            pages=[13, 14], entry_code="CT-007", entry_title="CT-007 第一时间清点 / 中路",
+            page_texts={
+                "13": "CT-007 第一时间清点 / 中路 / C9 中出(丢桥烟)-131\n中路展开时，B门同步行动。",
+                "14": "CT-007 第一时间清点 / 中路 / C9 中出(丢桥烟)-131\n续\n原站战术图 2 / 3",
+            },
+        ),
+        make_hit("p13", 13, "CT-007 第一时间清点 / 中路\n中路展开时，B门同步行动。", 0.95, kind="detail", codes=["CT-007"]),
+        make_hit("p14", 14, "CT-007 第一时间清点 / 中路\n续", 0.9, kind="detail", codes=["CT-007"]),
+    ]
+    r = make_retriever(hits, top_k=4)
+    got = r.search("CT-007 中路展开时 B门同步行动")
+    # detail 页被同编号 entry 父块覆盖，不再重复返回
+    assert [h.get("entry_code") for h in got] == ["CT-007"]
+    h = got[0]
+    assert h["pages"] == [13, 14]
+    assert h["page"] == 13
+    assert "中路展开时" in h["excerpt"]
+    assert h["excerpt"] in hits[0]["payload"]["page_texts"]["13"]
+    assert h["excerpt_start"] == hits[0]["payload"]["page_texts"]["13"].find(h["excerpt"])
+    prompt = build_prompt("CT-007 中路展开时 B门同步行动", got)
+    assert "[anubis.pdf 第13-14页]" in prompt
+    assert "B门同步行动" in prompt
 
 
 def test_build_prompt_with_filename():

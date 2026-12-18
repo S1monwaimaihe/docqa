@@ -530,3 +530,43 @@ curl http://localhost:8000/health
   - 单轮：**37/37 + 8/8**，errors 0，`images_checked=25`、`image_issues=0`；4.59s，prompt 707 / completion 210（合计 31833 / 9457）
   - 多轮：**8/8**，errors 0，`images_checked=7`、`image_issues=0`；5.72s，prompt 848 / completion 275（合计 6785 / 2198）
 - 实测 `anubis` 第 7 页全图 116,980B / 缩略图 5,608B，`mirage` 第 183 页 123,560B / 6,304B；`data/images` 25 个引用页共 3.62MB（可随时删除重建）
+
+---
+
+## 18. 条目级切块与精确裁剪（2026-12-18）
+
+### 条目级切块（父块 + 页块混合）
+
+| 模块 | 修改 |
+|---|---|
+| `entries.py`（新增） | `group_entries()` 将同一 CT/T 编号的多页 detail 块合并成条目父块：`code/title/pages/text/page_texts`；清理“原始笔记/资料 N”噪声行、去重续页重复标题，保留“原站战术图 x/n · 按来源顺序排列”与 `BOSHGG` 页脚；`entry_point_id` 确定性 UUID；`entry_payload` 写入 `kind=entry/pages/entry_code/entry_title/page_texts/codes` |
+| `store.py` | 新增 `upsert_entries`（写入失败回滚旧条目）、`delete_entries`、`_fetch_entry_points`；`scroll_chunks(doc_id=None, include_entries=False)` 默认仍只返回页块（兼容原调用），`include_entries=True` 返回页块+条目块并附带 `pages/page_texts/entry_code/entry_title`；删除文档会一并删除其条目块 |
+| `ingest.py` / `build_index.py` | 入库完成页块后自动编码并写入条目父块；条目写入异常时清理条目并保留页级兜底；`build_index.py --rebuild-entries` 为已有文档迁移（anubis 130 条目覆盖 194 页；mirage 127 条目覆盖 233 页，已对现网执行） |
+| `rag.py` | `refresh` 加载页块+条目块；检索时已建立条目父块的 detail 页自动过滤，不再与父块重复占用 top-4；无编号文档/无条目块自动回退页级；`make_hit` 返回 `pages/entry_code/entry_title`，多页条目按问题词重叠选最佳页生成摘录（偏移对该页原文有效）；`source_label` 支持 `第13-15页`、`第13、15页`；Prompt 说明多页条目可写页码范围 |
+| API/前端 | `Source` 增加 `pages/entry_code/entry_title`；来源 chip 显示页码范围；`renderAnswerImages` 匹配 `s.pages` 中所有被引用页并逐页加载图片；历史会话兼容旧 `sources`（缺 `pages` 回退 `[page]`） |
+
+### 精确裁剪（截图内容区）
+
+- `images.py` 新增 `_crop_desktop_screenshot`：仅当宽高比 1.55–2.0、宽 ≥1000 且检测到顶部“浅色浏览器栏 → 深色内容区”强跳变时启用；裁剪顶部浏览器栏、底部约 10% 控制条、以及右侧亮色竖分隔线后的系统任务栏；检测不满足时不做任何裁剪（避免误伤普通图片）。
+- 真实截图：`anubis` 第 7 页 1584×891 → **1522×712**、第 22 页 → 1527×712、`mirage` 第 183 页 → 1522×712；缓存版本升至 `CACHE_VERSION=3` 自动重建。
+- 与既有去纯色边框（最多 12%）串联执行，测试新增 1600×900 合成桌面截图裁剪用例。
+
+### A/B 评估（真实模型，同一评估集）
+
+| 指标 | 页级（改前） | 条目级（改后） |
+|---|---|---|
+| 单轮 45 题 | 37/37 + 8/8，errors 0 | **37/37 + 8/8，errors 0** |
+| 单轮 图片校验 | images_checked 25 / issues 0 | **images_checked 34 / issues 0** |
+| 单轮 prompt / completion | 707 / 210（31833 / 9457） | 799 / 229（35944 / 10306） |
+| 单轮 平均延迟 | 4.59s | 4.67s |
+| 多轮 8 题 | 8/8，errors 0 | **8/8，errors 0** |
+| 多轮 图片校验 | images_checked 7 / issues 0 | **images_checked 8 / issues 0** |
+| 多轮 prompt / completion | 848 / 275（6785 / 2198） | 951 / 279（7607 / 2235） |
+| 多轮 平均延迟 | 5.72s | 5.57s |
+
+> 结论：正确率不降；多页条目的完整上下文使单轮 prompt 约 +13%、多轮约 +12%，换来同一报名多页内容不再被截断/重复占 top-4，引用页码范围覆盖更多页、图片校验覆盖 page 数增加（25→34、7→8）。中途尝试把“原站战术图/ BOSHGG”也当噪声删除时 q14/q17 失败，已回退为仅清理资料链接行并保留页脚信息。
+
+### 验证
+
+- `ruff`、`mypy`（13 files）通过；单测/集成 **94 passed**（未设 `QDRANT_TEST_URL` 时 93 passed/1 skipped），覆盖率 **89.6%**；E2E **4 passed**
+- `build_index.py --rebuild-entries` 迁移已执行并写入 Qdrant；真实评估 37/37+8/8 与 8/8 全通过

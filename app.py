@@ -96,6 +96,9 @@ class AskRequest(BaseModel):
 
 class Source(BaseModel):
     page: int
+    pages: list[int] = []
+    entry_code: str = ""
+    entry_title: str = ""
     score: float
     vector_score: float = 0.0
     fusion_score: float = 0.0
@@ -166,6 +169,9 @@ class SessionRename(BaseModel):
 def _source_dict(h: dict) -> dict:
     return {
         "page": h["page"],
+        "pages": h.get("pages") or [h["page"]],
+        "entry_code": h.get("entry_code", ""),
+        "entry_title": h.get("entry_title", ""),
         "score": h["score"],
         "vector_score": h.get("vector_score", 0.0),
         "fusion_score": h.get("fusion_score", 0.0),

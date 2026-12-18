@@ -1,13 +1,16 @@
 import hashlib
 import io
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 
 from pypdf import PdfReader
 
 from constants import ID_RE
+from entries import group_entries
 from store import DocumentStore, DuplicateDocumentError
 
+logger = logging.getLogger("docqa.ingest")
 UPLOAD_DIR = Path("data/uploads")
 
 
@@ -86,4 +89,22 @@ def ingest_pdf(
     if save_file:
         UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
         (UPLOAD_DIR / f"{doc_id}.pdf").write_bytes(data)
+    try:
+        entries = group_entries(chunks)
+        if entries:
+            entry_vectors = model.encode(
+                [e["text"] for e in entries],
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
+            store.upsert_entries(doc, entries, entry_vectors)
+        else:
+            store.delete_entries(doc_id)
+    except Exception:
+        # 条目级父块失败时退回页级检索，避免影响上传成功
+        logger.exception("条目录入失败，保留页级检索 doc_id=%s", doc_id)
+        try:
+            store.delete_entries(doc_id)
+        except Exception:
+            logger.exception("清理失败条目块出错 doc_id=%s", doc_id)
     return saved or {k: doc[k] for k in ("id", "filename", "pages", "chunks", "created_at")}

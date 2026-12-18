@@ -19,6 +19,7 @@ from qdrant_client.models import (
 
 from config import settings
 from constants import EMBED_DIM, EMBED_MODEL, INDEX_SCHEMA_VERSION
+from entries import entry_payload, entry_point_id
 
 logger = logging.getLogger("docqa.store")
 DEFAULT_COLLECTION = "docqa_chunks"
@@ -268,6 +269,70 @@ class DocumentStore:
             points_selector=models.FilterSelector(filter=self._doc_filter(doc_id)),
         )
 
+    def _entry_filter(self, doc_id: str) -> Filter:
+        return Filter(
+            must=[
+                FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
+                FieldCondition(key="kind", match=MatchValue(value="entry")),
+            ]
+        )
+
+    def _fetch_entry_points(self, doc_id: str) -> list[PointStruct]:
+        points: list[PointStruct] = []
+        offset = None
+        while True:
+            records, offset = self.client.scroll(
+                collection_name=self.collection,
+                scroll_filter=self._entry_filter(doc_id),
+                limit=256,
+                offset=offset,
+                with_payload=True,
+                with_vectors=True,
+            )
+            for rec in records:
+                if rec.vector is not None:
+                    points.append(PointStruct(id=rec.id, vector=cast(Any, rec.vector), payload=rec.payload or {}))
+            if offset is None:
+                break
+        return points
+
+    def delete_entries(self, doc_id: str) -> None:
+        with self._lock:
+            self.client.delete(
+                wait=True,
+                collection_name=self.collection,
+                points_selector=models.FilterSelector(filter=self._entry_filter(doc_id)),
+            )
+
+    def upsert_entries(self, doc: dict, entries: list[dict], vectors) -> int:
+        """写入条目级父块（kind=entry）；失败时回滚旧条目点并抛出异常。"""
+        doc_id = doc["id"]
+        points: list[PointStruct] = []
+        for entry, vector in zip(entries, vectors):
+            points.append(
+                PointStruct(
+                    id=entry_point_id(doc_id, entry["code"]),
+                    vector=[float(x) for x in vector],
+                    payload=entry_payload(doc, entry),
+                )
+            )
+        with self._lock:
+            old_points = self._fetch_entry_points(doc_id)
+            try:
+                self.delete_entries(doc_id)
+                for i in range(0, len(points), 64):
+                    self.client.upsert(collection_name=self.collection, points=points[i : i + 64], wait=True)
+            except Exception:
+                logger.exception("写入条目块失败，回滚旧条目 doc_id=%s", doc_id)
+                try:
+                    self.delete_entries(doc_id)
+                    for i in range(0, len(old_points), 64):
+                        self.client.upsert(collection_name=self.collection, points=old_points[i : i + 64], wait=True)
+                except Exception:
+                    logger.exception("回滚旧条目块失败 doc_id=%s", doc_id)
+                raise
+        return len(points)
+
     def _restore_points(self, doc_id: str, old_points: list[PointStruct]) -> None:
         try:
             self._delete_doc_points(doc_id)
@@ -373,7 +438,7 @@ class DocumentStore:
             logger.debug("关闭 Qdrant 客户端失败", exc_info=True)
 
     # ---------- 读取 / 检索 ----------
-    def scroll_chunks(self, doc_id: str | None = None) -> list[dict]:
+    def scroll_chunks(self, doc_id: str | None = None, include_entries: bool = False) -> list[dict]:
         flt = self._doc_filter(doc_id) if doc_id else None
         chunks: list[dict] = []
         offset = None
@@ -388,20 +453,27 @@ class DocumentStore:
             )
             for p in points:
                 pl = p.payload or {}
+                kind = pl.get("kind", "detail")
+                if kind == "entry" and not include_entries:
+                    continue
                 chunks.append(
                     {
                         "id": str(p.id),
                         "doc_id": pl.get("doc_id", ""),
                         "filename": pl.get("filename", ""),
                         "page": pl.get("page", 0),
-                        "kind": pl.get("kind", "detail"),
+                        "pages": pl.get("pages") or [pl.get("page", 0)],
+                        "kind": kind,
                         "text": pl.get("text", ""),
                         "codes": pl.get("codes", []),
+                        "entry_code": pl.get("entry_code", ""),
+                        "entry_title": pl.get("entry_title", ""),
+                        "page_texts": pl.get("page_texts") or {},
                     }
                 )
             if offset is None:
                 break
-        chunks.sort(key=lambda c: (c["doc_id"], c["page"]))
+        chunks.sort(key=lambda c: (c["doc_id"], c["page"], c["kind"]))
         return chunks
 
     def get_page(self, doc_id: str, page: int) -> dict | None:

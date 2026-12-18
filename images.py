@@ -16,7 +16,7 @@ MAX_IMAGES_PER_PAGE = 6
 MIN_IMAGE_SIDE = 64
 THUMB_WIDTH = 360
 THUMB_QUALITY = 75
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 TRIM_MAX_FRAC = 0.12
 TRIM_TOL = 10
 _lock = threading.RLock()
@@ -51,6 +51,40 @@ def _fingerprint(path: Path) -> dict | None:
 def _cache_dir(doc_id: str, page: int) -> Path:
     return IMAGE_CACHE_DIR / doc_id / str(page)
 
+
+
+def _crop_desktop_screenshot(im):
+    """裁剪桌面浏览器截图的顶部浏览器栏、底部视频控制条与右侧系统任务栏（仅高置信度匹配时生效）。"""
+    width, height = im.size
+    if width < 1000 or not (1.55 <= width / max(height, 1) <= 2.0):
+        return im
+    gray = np.asarray(im.convert("L"), dtype=np.float32)
+    row_means = gray.mean(axis=1)
+    top = 0
+    limit = int(height * 0.3)
+    for y in range(max(1, int(height * 0.05)), limit):
+        prior = row_means[max(0, y - 12) : max(1, y - 2)]
+        after = row_means[y : min(height, y + 8)]
+        if len(prior) and len(after) and float(prior.mean()) > 150 and float(row_means[y]) < 100 and float(after.mean()) < 100:
+            top = y
+            break
+    if top == 0:
+        return im
+    body_bottom = int(height * 0.9)
+    if body_bottom - top < height * 0.5:
+        return im
+    col_means = gray[top:body_bottom, :].mean(axis=0)
+    right = width
+    for x in range(int(width * 0.9), int(width * 0.985)):
+        left_ref = col_means[max(0, x - 4)]
+        right_ref = col_means[min(width - 1, x + 4)]
+        if col_means[x] > 80 and col_means[x] >= left_ref + 20 and col_means[x] >= right_ref + 20:
+            right = x
+            break
+    box = (0, top, right, body_bottom)
+    if box[2] - box[0] < width * 0.8:
+        return im
+    return im.crop(box)
 
 def _trim_uniform_border(im):
     """保守裁掉四周纯色/近纯色边框（最多各裁 12%），整图纯色或裁剪过度时保持原图。"""
@@ -149,7 +183,7 @@ def page_images(doc: dict, page: int) -> list[dict]:
             cdir.mkdir(parents=True, exist_ok=True)
             entries: list[dict] = []
             for idx, (_, original) in enumerate(found):
-                im = _trim_uniform_border(original)
+                im = _trim_uniform_border(_crop_desktop_screenshot(original))
                 width, height = im.size
                 fname = f"{idx}.jpg"
                 im.save(cdir / fname, format="JPEG", quality=85, optimize=True)

@@ -284,13 +284,24 @@ function appendUserMessage(content, rewritten) {
   return note;
 }
 
+function sourcePageText(s) {
+  const raw = Array.isArray(s.pages) && s.pages.length ? s.pages : [s.page];
+  const pages = [...new Set(raw.map(Number).filter(Boolean))].sort((a, b) => a - b);
+  if (!pages.length) return "第" + s.page + "页";
+  if (pages.length === 1) return "第" + pages[0] + "页";
+  const contiguous = pages.every((v, i) => i === 0 || v === pages[i - 1] + 1);
+  return contiguous
+    ? "第" + pages[0] + "-" + pages[pages.length - 1] + "页"
+    : "第" + pages.join("、") + "页";
+}
+
 function makeSourceChip(s) {
   const chip = el("button", "chip");
   chip.type = "button";
   const prefix = s.filename ? s.filename + " · " : "";
   const finalScore = Number(s.score || 0);
   const vecText = s.vector_score ? " · 向量相似度 " + Number(s.vector_score).toFixed(3) : "";
-  chip.textContent = prefix + "第" + s.page + "页 · 综合 " + finalScore.toFixed(4);
+  chip.textContent = prefix + sourcePageText(s) + " · 综合 " + finalScore.toFixed(4);
   chip.title = "综合排序分 " + finalScore.toFixed(4) + vecText
     + (s.excerpt ? " · 点击查看原文 · 摘录：" + s.excerpt : " · 点击查看原文");
   chip.addEventListener("click", () => openCitation(s));
@@ -357,11 +368,15 @@ async function renderAnswerImages(state, sources) {
   const chosen = [];
   const seen = new Set();
   for (const s of sources) {
-    if (!s.doc_id || !s.page || !cited.has(Number(s.page))) continue;
-    const key = s.doc_id + ":" + s.page;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    chosen.push(s);
+    if (!s.doc_id || !s.page) continue;
+    const pages = Array.isArray(s.pages) && s.pages.length ? s.pages : [s.page];
+    for (const page of pages) {
+      if (!cited.has(Number(page))) continue;
+      const key = s.doc_id + ":" + page;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      chosen.push(Object.assign({}, s, { page: Number(page) }));
+    }
   }
   if (!chosen.length) return;
   const token = (state.imagesToken || 0) + 1;

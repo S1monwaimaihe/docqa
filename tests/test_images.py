@@ -57,6 +57,32 @@ def test_page_images_trims_uniform_border(tmp_path, monkeypatch):
     assert 130 <= entries[0]["height"] < 180
 
 
+def test_page_images_crops_desktop_screenshot_chrome(tmp_path, monkeypatch):
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    monkeypatch.setattr(images, "UPLOAD_DIR", uploads)
+    monkeypatch.setattr(images, "IMAGE_CACHE_DIR", tmp_path / "images")
+    # 1600x900 模拟桌面截图：顶部 90px 浅色浏览器栏、右侧 60px 任务栏、底部 90px 深色控制条
+    import numpy as np
+    from PIL import Image
+    arr = np.zeros((900, 1600, 3), dtype=np.uint8)
+    arr[:, :] = (30, 35, 45)
+    arr[:90, :, :] = (235, 235, 235)
+    arr[:90:15, :, :] = (180, 180, 180)
+    arr[810:, :, :] = (20, 20, 20)
+    arr[810:814, :, :] = (60, 60, 60)
+    arr[:, 1540:1541, :] = (245, 245, 245)
+    arr[400:405, :, :] = (200, 120, 40)  # 避免内容区完全均匀
+    arr[:, 700:705, :] = (200, 120, 40)
+    screenshot = Image.fromarray(arr, "RGB")
+    (uploads / "desk.pdf").write_bytes(make_pdf_from_pil(screenshot, "CT-001 desktop"))
+    entries = images.page_images({"id": "desk", "filename": "desk.pdf"}, 1)
+    assert len(entries) == 1
+    # 顶部浏览器栏裁掉约 90px；底部裁到 90% 高度；右侧任务栏裁到 x=1540
+    assert entries[0]["height"] <= 720
+    assert entries[0]["width"] == 1540
+
+
 def test_page_images_multiple_images(tmp_path, monkeypatch):
     uploads = tmp_path / "uploads"
     uploads.mkdir()

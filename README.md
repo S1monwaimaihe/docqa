@@ -49,13 +49,13 @@ docker compose exec docqa uv run --no-sync python build_index.py
 uv run ruff check .             # 代码检查（E/F/I 规则）
 uv run mypy                     # 类型检查（11 个生产模块，check_untyped_defs）
 $env:QDRANT_TEST_URL="http://localhost:6333"; uv run pytest -q
-# 90 passed（含 1 个真实 Qdrant 集成测试）；未设置 QDRANT_TEST_URL 时为 89 passed, 1 skipped
+# 94 passed（含 1 个真实 Qdrant 集成测试）；未设置 QDRANT_TEST_URL 时为 93 passed, 1 skipped
 uv run pytest -q e2e --no-cov   # Playwright 前端 E2E（4 passed，需本机 Chrome；可用 E2E_BROWSER_CHANNEL 指定）
 uv run python eval.py           # 单轮评估集 45 题（37 正例 + 8 负例，跨 anubis / orion），写 data/eval_report.json
 uv run python eval.py --multiturn  # 多轮改写评估集 8 题，写 data/eval_multiturn_report.json
 ```
 
-持续集成：`.github/workflows/ci.yml` 在每次 push / PR 到 `main` 时启动 `qdrant/qdrant:v1.20.4` service，执行 `uv sync --frozen` → `uv run ruff check .` → `uv run mypy` → `uv run pytest -q --cov=. --cov-fail-under=80` → Playwright E2E `uv run pytest -q e2e --no-cov`（dummy `DEEPSEEK_API_KEY`、不调用真实模型；覆盖率门槛 80%，当前 90.4%）。
+持续集成：`.github/workflows/ci.yml` 在每次 push / PR 到 `main` 时启动 `qdrant/qdrant:v1.20.4` service，执行 `uv sync --frozen` → `uv run ruff check .` → `uv run mypy` → `uv run pytest -q --cov=. --cov-fail-under=80` → Playwright E2E `uv run pytest -q e2e --no-cov`（dummy `DEEPSEEK_API_KEY`、不调用真实模型；覆盖率门槛 80%，当前 89.6%）。
 
 **前端 E2E（`e2e/`）**：`tests/e2e/mock_app.py` 启动真实 FastAPI 应用（仅把 Retriever / LLM / 改写替换为确定性桩），Playwright 在真实 Chrome 中覆盖：首屏文档加载与引用弹层 `<mark>` 高亮、复制回答、多轮追问改写提示、历史会话回放与引用恢复、会话重命名/删除、上传进度与文档删除、停止生成及停止后继续提问。CI 若 runner 未自带 Chrome，会自动 `playwright install --with-deps chromium` 并切换浏览器。
 
@@ -64,9 +64,9 @@ uv run python eval.py --multiturn  # 多轮改写评估集 8 题，写 data/eval
 | 指标 | 结果 |
 |---|---|
 | 正例 / 负例通过 | 37/37、8/8（errors 0） |
-| 引用页图片校验 | images_checked 25 / image_issues 0 |
-| 平均延迟 | 4.59 s（受上游网络波动影响） |
-| 平均 tokens | prompt 707 / completion 210（45 题合计 31833 / 9457） |
+| 引用页图片校验 | images_checked 34 / image_issues 0 |
+| 平均延迟 | 4.67 s（受上游网络波动影响） |
+| 平均 tokens | prompt 799 / completion 229（45 题合计 35944 / 10306） |
 | 与 W2 全文基线相比 | prompt 约 19.7k → 707（约 -96%） |
 
 > 评估集维护：`q26` 原关键词 `1人烟火` 会误杀「1人**购买**烟火」，已改为 `["烟火","半甲"]`；同时为 q04/q05/q06/q07/q13/q16/q21/q23/q25/q27/q29/q30/q32 及多轮 m01/m03/m08 增加同义表述/拆分关键词容错，评估匹配统一 NFKC 全半角、忽略空白/连字符/下划线/逗号；拒答短语扩展为常见同义表达。`q21` 原题「用哪两颗闪来清中远？」与资料「两颗中远闪」语义有歧义、模型偶发拒答，题面改为「CT-011 清中远时使用什么闪？」后稳定通过（引用 `[22]`）。
@@ -76,9 +76,9 @@ uv run python eval.py --multiturn  # 多轮改写评估集 8 题，写 data/eval
 | 指标 | 结果 |
 |---|---|
 | 通过 | 8/8（8 题均触发改写，errors 0） |
-| 引用页图片校验 | images_checked 7 / image_issues 0 |
-| 平均延迟 | 5.72 s（含改写调用 + 回答调用，受上游网络波动影响） |
-| 平均 tokens | prompt 848 / completion 275（合计 6785 / 2198，含改写 Prompt） |
+| 引用页图片校验 | images_checked 8 / image_issues 0 |
+| 平均延迟 | 5.57 s（含改写调用 + 回答调用，受上游网络波动影响） |
+| 平均 tokens | prompt 951 / completion 279（合计 7607 / 2235，含改写 Prompt） |
 
 > 多文档评估使用 `fixtures/orion.pdf`（两页英文模拟文档，`doc_id=orion`），由 `eval.py` 临时入库并在评估结束（含失败/异常）时自动清理，不会污染现有文档库；评估中单题 LLM 异常会记为 `ERROR` 并继续后续题目。
 
@@ -111,7 +111,7 @@ docker compose run --rm docqa python -c "from huggingface_hub import snapshot_do
 | GET | `/sessions/{id}/messages` | 返回 `{"session", "messages": [...]}`；消息含 `role/content/rewritten_query/doc_id/sources` |
 | PATCH | `/sessions/{id}` | 重命名会话 `{"title": "..."}`（1–60 字，空白归一化，返回更新后的会话） |
 | DELETE | `/sessions/{id}` | 删除会话及消息（204） |
-| POST | `/ask` | `{"question": "...", "doc_id": null, "session_id": null}` → `{"answer", "sources", "session_id", "rewritten_query"}`；`sources` 含 `page/score/vector_score/fusion_score/rerank_score/doc_id/filename/excerpt/excerpt_start/excerpt_end` |
+| POST | `/ask` | `{"question": "...", "doc_id": null, "session_id": null}` → `{"answer", "sources", "session_id", "rewritten_query"}`；`sources` 含 `page/pages/entry_code/entry_title/score/vector_score/fusion_score/rerank_score/doc_id/filename/excerpt/excerpt_start/excerpt_end`（多页条目的 `pages` 为页码列表，`page` 为命中页） |
 | POST | `/ask/stream` | SSE 流式：有 `session_id` 时先 `event: query`（含 `rewritten_query`）→ `event: sources` → 多次 `data: {"delta": "..."}` → `event: done` |
 
 - `doc_id` 可选：不传 = 检索全部文档；传入不存在文档返回 404。
@@ -121,8 +121,9 @@ docker compose run --rm docqa python -c "from huggingface_hub import snapshot_do
 - **相关度字段**：`score` 为最终排序分（未重排时 = `fusion_score` 即 RRF 融合分，开启重排时 = `rerank_score`），保证来源顺序与 `score` 单调一致；`vector_score` 为 Qdrant 向量余弦相似度（含编号 +0.5 加权）；前端来源 chip 显示“综合分”，悬停可见向量相似度。
 - **索引元数据与重建**：`embed_model / embed_dim / schema_version` 记录在 `registry.sqlite` 的 `index_meta` 表，启动时校验 Qdrant 集合维度与元数据；更换 embedding 模型/维度会直接报错并提示执行 `uv run python build_index.py --recreate`（清空当前 Qdrant 集合、文档注册表与元数据，**会话记录保留**，需重新入库文档）。
 - **写入一致性**：入库/删除若 Qdrant 或 SQLite 任一步失败，会回滚旧向量与注册表并记录异常；payload 索引创建失败记录 warning 不静默吞掉；服务退出时关闭 Qdrant 客户端与两个 SQLite 连接。
-- **引用页图片**：回答中的引用页若有内嵌图片（本战术库每个正文页 1 张原站截图），前端会在答案下方展示“相关图片（来自引用页）”缩略图，点击可放大查看；仅展示答案实际引用页码对应的来源页，不展示无关检索页。图片按需提取并缓存到 `data/images/{doc_id}/{page}/`：全尺寸 JPEG + 360px 宽 WebP 缩略图（`0.jpg` / `0_thumb.webp`），提取时保守裁掉四周最多 12% 的纯色边框，按源文件大小+mtime 指纹校验失效（缓存版本 `CACHE_VERSION=2`），删除文档时同步清理；源 PDF 定位顺序为 `data/uploads/{doc_id}.pdf` → `data/{filename}`，源 PDF 缺失时接口返回空列表不报错（需保留/重新上传原 PDF 才能提取图片）。
-- **图片缓存与清理策略**：`data/images/` 是**可随时删除重建的派生缓存**，不影响 Qdrant 向量、文档注册表、会话与上传源文件。路径布局 `data/images/{doc_id}/{page}/manifest.json + N.jpg + N_thumb.webp`；缩略图约 5–6KB、全图约 100–120KB/页（实测 anubis 第 7 页全图 116,980B / 缩略图 5,608B；mirage 第 183 页 123,560B / 6,304B）。当前不自动淘汰，整库缓存约为“被访问页数 × 0.12MB”，实测 25 个引用页 + 缩略图共 3.62MB / 86 个文件。清理命令（PowerShell，可随时执行，按需重建）：
+- **引用页图片**：回答中的引用页若有内嵌图片（本战术库每个正文页 1 张原站截图），前端会在答案下方展示“相关图片（来自引用页）”缩略图，点击可放大查看；仅展示答案实际引用页码对应的来源页，不展示无关检索页。图片按需提取并缓存到 `data/images/{doc_id}/{page}/`：全尺寸 JPEG + 360px 宽 WebP 缩略图（`0.jpg` / `0_thumb.webp`），提取时先高置信度裁掉桌面截图顶部浏览器栏、底部视频控制条与右侧系统任务栏，再保守裁掉四周最多 12% 的纯色边框（真实 1584×891 截图裁为约 1522–1537×712），按源文件大小+mtime 指纹校验失效（缓存版本 `CACHE_VERSION=3`），删除文档时同步清理；源 PDF 定位顺序为 `data/uploads/{doc_id}.pdf` → `data/{filename}`，源 PDF 缺失时接口返回空列表不报错（需保留/重新上传原 PDF 才能提取图片）。
+- **条目级切块与精确裁剪**：入库时按 CT/T 编号把跨页 detail 页合并为条目级父块（`kind=entry`，payload 含 `pages/page_texts/entry_code/entry_title/text`）；父块文本去掉“原始笔记/资料 N”导航噪声并去重续页标题，但保留“原站战术图 x/n · 按来源顺序排列”和 `BOSHGG` 页脚信息。检索优先返回条目父块，被条目覆盖的 detail 页不再重复占 top-4；无 CT/T 编号的文档（如 orion）自动回退页级检索。多页条目 Prompt 标注 `[文件名 第13-15页]`，`sources` 返回 `pages` 列表，来源 chip 显示页码范围，图片按答案引用的每个页码全部加载。已有文档迁移：`uv run python build_index.py --rebuild-entries`（当前 anubis 130 个条目覆盖 194 页、mirage 127 个条目覆盖 233 页）。
+- **图片缓存与清理策略**：`data/images/` 是**可随时删除重建的派生缓存**，不影响 Qdrant 向量、文档注册表、会话与上传源文件。路径布局 `data/images/{doc_id}/{page}/manifest.json + N.jpg + N_thumb.webp`；缩略图约 5–6KB、全图约 100–120KB/页（实测 anubis 第 7 页全图 116,980B / 缩略图 5,608B；mirage 第 183 页 123,560B / 6,304B）。当前不自动淘汰，整库缓存约为“被访问页数 × 0.12MB”，当前实测 data/images 共 4.22MB / 119 个文件（约 34 个已缓存引用页，含条目级多页引用与缩略图）。清理命令（PowerShell，可随时执行，按需重建）：
 
   ```powershell
   Get-ChildItem data\images -Recurse -File | Measure-Object Length -Sum   # 查看占用
@@ -165,7 +166,7 @@ data/uploads/（上传 PDF）  data/registry.sqlite（文档注册表 + 会话/�
 
 - 多 worker / 多副本部署（当前检索状态在单进程内用 `RLock` 串行化；多进程需共享缓存失效或按版本重建）
 - 生产鉴权、按 IP 限流、多租户隔离、上传异步化与病毒/PDF 炸弹防护（当前仅校验 `%PDF-` 魔数与 50MB 上限）
-- 条目级/父子块切块与精确段落高亮（当前摘录定位到整页原文中的相关行/片段）
+- 更细粒度的段落级高亮（当前摘录定位到页内相关行/片段，条目级已合并多页上下文）
 - Qdrant 稀疏向量原生混合检索、rerank 精排重新评估（当前可选、默认关闭）
 - 回答反馈（👍/👎）回流评估集
 
@@ -206,3 +207,4 @@ data/uploads/（上传 PDF）  data/registry.sqlite（文档注册表 + 会话/�
 - 2026-12-18 评估稳健性巡查：全量检查 45 单轮 + 8 多轮关键词；`eval.py` 匹配改为 NFKC + 去空白/连字符/下划线/逗号，拒答短语扩充；13 道单轮 + 3 道多轮改为同义/拆分关键词容错；澄清 `q21` 歧义题面；`test_eval` 增至 5 个用例；单轮复跑 37/37 + 8/8（5.23s，prompt 707/completion 226），多轮 8/8（7.71s，prompt 856/completion 300）；测试 82 passed
 - 2026-12-18 回答附带引用页图片：新增 `images.py`（按页提取 PDF 内嵌图片：过滤 <64px 图标、按面积排序最多 6 张、转 JPEG 缓存 `data/images/{doc_id}/{page}/`、源文件 size+mtime 校验、删除文档清理）+ 两个图片接口；前端回答完成后按答案引用的页码加载来源页图片，展示缩略图与“相关图片（来自引用页）”，点击弹层放大（历史回放同样生效）；E2E 增加图片缩略图/放大校验；新增 `tests/test_images.py` 4 例 + API 图片接口测试，测试 87 passed（未设 `QDRANT_TEST_URL` 时 86 passed/1 skipped），覆盖率 90.3%；依赖新增 `pillow`
 - 2026-12-18 图片体验补全：`images.py` 增加保守去纯色边框（最多 12%）、WebP 缩略图（360px，约 5–6KB）、缓存版本 v2；图片接口增加 `thumb_url` / `?variant=thumb`；前端图片弹层升级为图库（上一张/下一张、50%–300% 缩放、重置、下载原图、键盘 ←/→/+/-/0/Esc、缩略图失败回退全图与失败占位）；`eval.py` 增加“引用页有内嵌图则必须返回全图+缩略图”的断言与 `images_checked/image_issues` 指标；新增去边框/多图/缩略图测试与 E2E 图库断言，测试 90 passed、覆盖率 90.4%；单轮 37/37+8/8（images_checked 25、issues 0）、多轮 8/8（images_checked 7、issues 0）；README 增加缓存布局/大小/清理策略
+- 2026-12-18 条目级切块/精确裁剪：新增 `entries.py` 按 CT/T 编号合并跨页 detail 为 `kind=entry` 父块（清理资料链接噪声、去重续页标题、保留原站战术图顺序与 BOSHGG 页脚），`ingest.py` 入库自动写父块、`store.py` 支持 `upsert_entries/delete_entries`、`scroll_chunks(include_entries=...)`，`rag.py` 优先条目父块并过滤被覆盖页块、多页条目来源标签与 `pages`/`entry_code`/`entry_title` 字段，前端 chip/图片支持页码范围；`images.py` 增加桌面截图浏览器栏/控制条/任务栏精确裁剪（1584×891→约 1522–1527×712，CACHE_VERSION=3）；`build_index.py` 增加 `--rebuild-entries`；新增 entries/store/rag/图片裁剪测试，单测 94 passed；A/B 评估单轮/多轮均 37/37+8/8、8/8（单轮 prompt 707→799，多轮 848→951，图片校验页数 25→34、7→8，issues 0）
