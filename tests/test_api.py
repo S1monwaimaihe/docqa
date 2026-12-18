@@ -7,6 +7,7 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 import app as app_mod
+import rewrite
 from conversation import ConversationStore
 from llm import LLMError
 from rag import Retriever
@@ -325,3 +326,101 @@ def test_stream_error_with_session_does_not_save(client, monkeypatch):
         body = "".join(r.iter_text())
     assert "event: error" in body
     assert client.get(f"/sessions/{sid}/messages").json()["messages"] == []
+
+
+def test_real_rewrite_call_on_followup_and_fallback(client, monkeypatch):
+    """不 mock app.rewrite_question，真实走 rewrite.rewrite_question -> rewrite.chat。"""
+    sid = client.post("/sessions").json()["id"]
+    rewrite_calls = []
+    searched = []
+    answer_prompts = []
+    orig_search = app_mod.retriever.search
+    orig_chat = app_mod.chat
+
+    def spy_search(question, doc_id=None):
+        searched.append((question, doc_id))
+        return orig_search(question, doc_id)
+
+    def spy_chat(prompt):
+        answer_prompts.append(prompt)
+        return orig_chat(prompt)
+
+    monkeypatch.setattr(app_mod.retriever, "search", spy_search)
+    monkeypatch.setattr(app_mod, "chat", spy_chat)
+
+    def fake_rewrite_chat(prompt):
+        rewrite_calls.append(prompt)
+        if len(rewrite_calls) == 1:
+            return "```\n改写后的问题：CT-001 属于哪一方？\n```"
+        raise LLMError("改写超时")
+
+    monkeypatch.setattr(rewrite, "chat", fake_rewrite_chat)
+
+    # 第一轮：无历史，不调用改写 LLM，直接用原问题检索
+    r1 = client.post("/ask", json={"question": "CT-001 的战术名称是什么？", "session_id": sid})
+    assert r1.status_code == 200
+    assert rewrite_calls == []
+    assert r1.json()["rewritten_query"] == "CT-001 的战术名称是什么？"
+    assert searched[-1] == ("CT-001 的战术名称是什么？", None)
+
+    # 第二轮：真实改写调用 1 次；Prompt 含历史与原问题；清洗后的问题用于检索/回答/落库
+    r2 = client.post("/ask", json={"question": "它属于哪一方？", "session_id": sid})
+    assert r2.status_code == 200
+    assert len(rewrite_calls) == 1
+    assert "CT-001 的战术名称是什么？" in rewrite_calls[0]
+    assert "它属于哪一方？" in rewrite_calls[0]
+    assert "改写后的问题" in rewrite_calls[0]
+    rewritten = "CT-001 属于哪一方？"
+    assert r2.json()["rewritten_query"] == rewritten
+    assert searched[-1] == (rewritten, None)
+    assert f"问题：{rewritten}" in answer_prompts[-1]
+    msgs = client.get(f"/sessions/{sid}/messages").json()["messages"]
+    assert len(msgs) == 4
+    assert msgs[2]["content"] == "它属于哪一方？"
+    assert msgs[2]["rewritten_query"] == rewritten
+
+    # 第三轮：改写 LLMError 自动回退原问题，不返回 502，仍正常检索并落库
+    r3 = client.post("/ask", json={"question": "那下一轮呢？", "session_id": sid})
+    assert r3.status_code == 200
+    assert len(rewrite_calls) == 2
+    assert r3.json()["rewritten_query"] == "那下一轮呢？"
+    assert searched[-1] == ("那下一轮呢？", None)
+    msgs = client.get(f"/sessions/{sid}/messages").json()["messages"]
+    assert len(msgs) == 6
+    assert msgs[4]["content"] == "那下一轮呢？"
+    assert msgs[4]["rewritten_query"] == "那下一轮呢？"
+
+
+def test_stream_real_rewrite_call(client, monkeypatch):
+    """流式路径同样真实走 rewrite 调用，并把改写后的问题写入 query 事件与检索。"""
+    sid = client.post("/sessions").json()["id"]
+    assert client.post("/ask", json={"question": "T-081 讲了什么？", "session_id": sid}).status_code == 200
+
+    rewrite_calls = []
+    searched = []
+    orig_search = app_mod.retriever.search
+
+    def spy_search(question, doc_id=None):
+        searched.append((question, doc_id))
+        return orig_search(question, doc_id)
+
+    def fake_rewrite_chat(prompt):
+        rewrite_calls.append(prompt)
+        return "改写后的问题是：T-081 续页讲了什么？\n补充解释：无"
+
+    monkeypatch.setattr(app_mod.retriever, "search", spy_search)
+    monkeypatch.setattr(rewrite, "chat", fake_rewrite_chat)
+
+    with client.stream("POST", "/ask/stream", json={"question": "那续页呢？", "session_id": sid}) as r:
+        assert r.status_code == 200
+        body = "".join(r.iter_text())
+    assert len(rewrite_calls) == 1
+    assert "那续页呢？" in rewrite_calls[0] and "T-081 讲了什么？" in rewrite_calls[0]
+    rewritten = "T-081 续页讲了什么？"
+    assert f'"rewritten_query": "{rewritten}"' in body
+    assert searched[-1] == (rewritten, None)
+    assert "event: done" in body
+    msgs = client.get(f"/sessions/{sid}/messages").json()["messages"]
+    assert len(msgs) == 4
+    assert msgs[2]["rewritten_query"] == rewritten
+    assert msgs[3]["content"] == "这是流式回答"

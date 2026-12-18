@@ -41,7 +41,11 @@ def clean_rewritten(raw: str) -> str:
     if not lines:
         return ""
     line = lines[0]
-    line = re.sub(r"^(?:改写后的问题|改写后|改写|独立问题|问题)\s*[:：]\s*", "", line)
+    line = re.sub(
+        r"^(?:改写后的问题(?:是)?|改写后(?:是)?|改写(?:为|成)?|独立问题|问题)\s*[:：]\s*",
+        "",
+        line,
+    )
     line = line.strip().strip("\"'“”‘’")
     return line.strip()
 

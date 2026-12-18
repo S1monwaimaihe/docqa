@@ -44,7 +44,7 @@ docker compose exec docqa uv run --no-sync python build_index.py
 ### 测试与评估
 
 ```powershell
-uv run pytest -q                # 51 passed：test_rag 14 / test_store 3 / test_conversation 3 / test_rewrite 7 / test_llm 8 / test_api 16
+uv run pytest -q                # 53 passed：test_rag 14 / test_store 3 / test_conversation 3 / test_rewrite 7 / test_llm 8 / test_api 18
 uv run python eval.py           # 单轮评估集 45 题（37 正例 + 8 负例，跨 anubis / orion），写 data/eval_report.json
 uv run python eval.py --multiturn  # 多轮改写评估集 8 题，写 data/eval_multiturn_report.json
 ```
@@ -159,4 +159,4 @@ data/uploads/（上传 PDF）  data/registry.sqlite（文档注册表 + 会话/�
 - 2026-12-17 A2 混合检索与评估集扩充：`rag.py` 增加中文二元组 BM25 + 向量 RRF 融合（`DENSE_WEIGHT=0.6` / `SPARSE_WEIGHT=0.4`），保留元数据过滤与编号加权；`eval_set.json` 从 21 题扩到 38 题（32 正例 + 6 负例，覆盖 T 进攻方、字面查询、易混淆条目、不存在编号/地图/价格等硬负例）；测试 23 passed；评估 32/32 + 6/6，平均 prompt 662 tokens
 - 2026-12-17 A3 重排序实验：`rag.py` 支持可选 CrossEncoder 重排序（`BAAI/bge-reranker-base`，粗召回 top-15 → 精排，`USE_RERANKER` 开关，默认关闭）；离线对比纯重排使 hit@1 0.969→0.844、MRR 0.984→0.917 且增加约 1.4s/次 CPU 延迟，决定不默认启用；测试增至 24 passed；模型缓存到本地 HF 缓存
 - 2026-12-17 A4 多文档与 Qdrant：新增 `store.py`（Qdrant v1.20.4 + SQLite 注册表）、`ingest.py`；`build_index.py` 改为通用入库 CLI（`--pdf/--doc-id`）；`rag.py` 改查 Qdrant 并支持 `doc_id` 过滤；`app.py` 新增 `/documents` 上传/列表/删除接口与 `/ask` 的 `doc_id`；网页端支持选择/上传/删除文档与文件名级引用；`docker-compose.yml` 新增 `qdrant` 服务；测试 31 passed；评估集扩到 45 题（37 正例 + 8 负例，含 `fixtures/orion.pdf` 多文档与跨文档负例）全过；Docker 镜像 2.18 GB 重建并端到端验证
-- 2026-12-18 C 多轮对话与引用验证：新增 `conversation.py`（SQLite sessions/messages）、`rewrite.py`（最近 3 轮改写 + 失败/空/超长回退 + `USE_QUERY_REWRITE` 开关）；`rag.py` 新增 `select_excerpt`（命中行 + 向后扩展上下文 ≤180 字、字符偏移）；`store.py` 新增 `get_page`（Qdrant 按 `doc_id+page` 取原文）；`app.py` 新增 `/sessions` CRUD、`/documents/{id}/pages/{page}`、`/ask`/SSE `session_id` 与 `rewritten_query`/`query` 事件，成功后落库消息（流式仅在完成时写）；`static/index.html` 升级聊天式多轮界面、会话下拉/新对话/删除、安全 Markdown、引用 chip 弹层原文 `<mark>` 高亮、历史回放；测试 51 passed；新增 `eval_multiturn.json` 8 题（`eval.py --multiturn`）8/8 通过（含改写调用平均延迟 2.73s/tokens prompt 795+completion 292），单轮 45 题维持 37/37 + 8/8
+- 2026-12-18 C 多轮对话与引用验证：新增 `conversation.py`（SQLite sessions/messages）、`rewrite.py`（最近 3 轮改写 + 失败/空/超长回退 + `USE_QUERY_REWRITE` 开关）；`rag.py` 新增 `select_excerpt`（命中行 + 向后扩展上下文 ≤180 字、字符偏移）；`store.py` 新增 `get_page`（Qdrant 按 `doc_id+page` 取原文）；`app.py` 新增 `/sessions` CRUD、`/documents/{id}/pages/{page}`、`/ask`/SSE `session_id` 与 `rewritten_query`/`query` 事件，成功后落库消息（流式仅在完成时写）；`static/index.html` 升级聊天式多轮界面、会话下拉/新对话/删除、安全 Markdown、引用 chip 弹层原文 `<mark>` 高亮、历史回放；测试 53 passed（含真实调用 `rewrite_question -> rewrite.chat` 的集成测试：首轮不调用、追问调用并清洗、`LLMError` 回退、流式 query 事件与检索用改写问题）；新增 `eval_multiturn.json` 8 题（`eval.py --multiturn`）8/8 通过（含改写调用平均延迟 2.73s/tokens prompt 795+completion 292），单轮 45 题维持 37/37 + 8/8

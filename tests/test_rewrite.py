@@ -17,6 +17,8 @@ def test_build_prompt_limits_history_and_clips_assistant():
 
 def test_clean_rewritten_variants():
     assert rewrite.clean_rewritten("改写后的问题：CT-001 属于哪一方？") == "CT-001 属于哪一方？"
+    assert rewrite.clean_rewritten("改写后的问题是：CT-001 属于哪一方？") == "CT-001 属于哪一方？"
+    assert rewrite.clean_rewritten("改写为：CT-012 使用什么道具？") == "CT-012 使用什么道具？"
     assert rewrite.clean_rewritten("```\nCT-012 使用什么道具？\n```") == "CT-012 使用什么道具？"
     assert rewrite.clean_rewritten("“CT-001 的战术名称是什么？”\n解释：……") == "CT-001 的战术名称是什么？"
 
