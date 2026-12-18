@@ -125,6 +125,12 @@ def _source_dict(h: dict) -> dict:
     }
 
 
+def _require_retriever() -> Retriever:
+    if retriever is None:
+        raise HTTPException(status_code=503, detail="服务尚未就绪")
+    return retriever
+
+
 def _check_doc_exists(doc_id: str | None) -> None:
     if doc_id and retriever is not None and getattr(retriever, "store", None) is not None:
         if retriever.store.get_document(doc_id) is None:
@@ -159,8 +165,7 @@ def list_documents() -> DocumentList:
 
 @app.post("/documents", status_code=201, response_model=DocumentOut)
 def upload_document(file: UploadFile = File(...)) -> DocumentOut:
-    if retriever is None:
-        raise HTTPException(status_code=503, detail="服务尚未就绪")
+    rt = _require_retriever()
     filename = Path(file.filename or "document.pdf").name
     if not filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="仅支持 PDF 文件")
@@ -169,6 +174,8 @@ def upload_document(file: UploadFile = File(...)) -> DocumentOut:
         raise HTTPException(status_code=400, detail="文件内容为空")
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="文件过大（上限 50MB）")
+    if b"%PDF-" not in data[:1024]:
+        raise HTTPException(status_code=400, detail="不是有效的 PDF 文件")
     doc_id = doc_id_from_bytes(data)
     with upload_lock:
         try:
@@ -176,8 +183,8 @@ def upload_document(file: UploadFile = File(...)) -> DocumentOut:
                 data,
                 filename,
                 doc_id,
-                retriever.store,
-                retriever.model,
+                rt.store,
+                rt.model,
                 save_file=True,
                 replace=False,
             )
@@ -185,29 +192,27 @@ def upload_document(file: UploadFile = File(...)) -> DocumentOut:
             raise HTTPException(status_code=409, detail=f"文档已存在: {exc.existing_id}") from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"PDF 解析失败: {exc}") from exc
-        retriever.refresh()
+        rt.refresh()
     return DocumentOut(**doc)
 
 
 @app.delete("/documents/{doc_id}", status_code=204)
 def delete_document(doc_id: str) -> Response:
-    if retriever is None:
-        raise HTTPException(status_code=503, detail="服务尚未就绪")
+    rt = _require_retriever()
     with upload_lock:
-        if not retriever.store.delete_document(doc_id):
+        if not rt.store.delete_document(doc_id):
             raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
         (UPLOAD_DIR / f"{doc_id}.pdf").unlink(missing_ok=True)
-        retriever.refresh()
+        rt.refresh()
     return Response(status_code=204)
 
 
 @app.get("/documents/{doc_id}/pages/{page}", response_model=PageOut)
 def get_document_page(doc_id: str, page: int) -> PageOut:
-    if retriever is None:
-        raise HTTPException(status_code=503, detail="服务尚未就绪")
-    if retriever.store.get_document(doc_id) is None:
+    rt = _require_retriever()
+    if rt.store.get_document(doc_id) is None:
         raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
-    data = retriever.store.get_page(doc_id, page)
+    data = rt.store.get_page(doc_id, page)
     if data is None:
         raise HTTPException(status_code=404, detail=f"页不存在: {doc_id} 第{page}页")
     return PageOut(**data)
@@ -256,10 +261,11 @@ def delete_session(session_id: str) -> Response:
 
 @app.post("/ask", response_model=AskResponse)
 def ask(req: AskRequest) -> AskResponse:
+    rt = _require_retriever()
     _check_doc_exists(req.doc_id)
     history = _session_history(req.session_id)
     rewritten = rewrite_question(req.question, history) if history else req.question
-    hits = retriever.search(rewritten, doc_id=req.doc_id)
+    hits = rt.search(rewritten, doc_id=req.doc_id)
     try:
         answer = chat(build_prompt(rewritten, hits))
     except LLMError as exc:
@@ -288,10 +294,11 @@ def ask(req: AskRequest) -> AskResponse:
 
 @app.post("/ask/stream")
 def ask_stream(req: AskRequest) -> StreamingResponse:
+    rt = _require_retriever()
     _check_doc_exists(req.doc_id)
     history = _session_history(req.session_id)
     rewritten = rewrite_question(req.question, history) if history else req.question
-    hits = retriever.search(rewritten, doc_id=req.doc_id)
+    hits = rt.search(rewritten, doc_id=req.doc_id)
     prompt = build_prompt(rewritten, hits)
 
     def event_generator():
@@ -307,6 +314,10 @@ def ask_stream(req: AskRequest) -> StreamingResponse:
                 yield f"data: {json.dumps({'delta': delta}, ensure_ascii=False)}\n\n"
         except LLMError as exc:
             yield f"event: error\ndata: {json.dumps({'detail': str(exc)}, ensure_ascii=False)}\n\n"
+            return
+        except Exception:
+            logger.exception("流式生成发生未预期异常 session_id=%s", req.session_id)
+            yield f"event: error\ndata: {json.dumps({'detail': '生成回答时发生内部错误'}, ensure_ascii=False)}\n\n"
             return
         if req.session_id and conversations is not None:
             try:

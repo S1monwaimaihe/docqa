@@ -21,7 +21,6 @@ data/
 tests/
 eval.py
 eval_set.json
-ask.py
-qa.py
-probe_pdf.py
-rag_qa.py
+eval_multiturn.json
+fixtures/
+CHANGELOG.md

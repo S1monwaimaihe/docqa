@@ -4,7 +4,7 @@ from pathlib import Path
 from huggingface_hub import try_to_load_from_cache
 from sentence_transformers import SentenceTransformer
 
-from ingest import EMBED_MODEL, classify_page, ingest_pdf
+from ingest import EMBED_MODEL, ingest_pdf
 from store import DocumentStore
 
 DEFAULT_PDF = Path("data/anubis-CT&T-20261216.pdf")

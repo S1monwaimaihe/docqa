@@ -199,9 +199,10 @@ def test_documents_upload_list_ask_delete(doc_client):
     r = doc_client.post("/documents", files={"file": ("mini-copy.pdf", pdf, "application/pdf")})
     assert r.status_code == 409
 
-    # 非 PDF / 空文件 -> 400
+    # 非 PDF / 空文件 / 伪 PDF -> 400
     assert doc_client.post("/documents", files={"file": ("a.txt", b"hi", "text/plain")}).status_code == 400
     assert doc_client.post("/documents", files={"file": ("empty.pdf", b"", "application/pdf")}).status_code == 400
+    assert doc_client.post("/documents", files={"file": ("fake.pdf", b"not a real pdf", "application/pdf")}).status_code == 400
 
     assert doc_client.delete(f"/documents/{doc_id}").status_code == 204
     assert doc_client.get("/documents").json() == {"documents": []}
@@ -311,6 +312,21 @@ def test_stream_with_session_emits_query_and_saves(client, monkeypatch):
     assert msgs[3]["content"] == "这是流式回答"
     assert msgs[3]["sources"][0]["page"] == 201
     assert len(msgs[3]["sources"]) == 2
+
+
+def test_stream_unexpected_exception_emits_safe_error(client, monkeypatch):
+    def broken(prompt):
+        raise RuntimeError("internal secret detail")
+        yield ""
+
+    monkeypatch.setattr(app_mod, "chat_stream", broken)
+    with client.stream("POST", "/ask/stream", json={"question": "ping"}) as r:
+        assert r.status_code == 200
+        body = "".join(r.iter_text())
+    assert "event: error" in body
+    assert "内部错误" in body
+    assert "secret detail" not in body
+    assert "event: done" not in body
 
 
 def test_stream_error_with_session_does_not_save(client, monkeypatch):

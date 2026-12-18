@@ -16,9 +16,17 @@ REPORT = Path("data/eval_report.json")
 MULTITURN_SET = Path("eval_multiturn.json")
 MULTITURN_REPORT = Path("data/eval_multiturn_report.json")
 FIXTURE_DOCS = {"orion": Path("fixtures/orion.pdf")}
+logger = logging.getLogger("docqa.eval")
 
 
-def ensure_fixture_docs(retriever: Retriever, items: list[dict]) -> None:
+def _short_err(exc: Exception) -> str:
+    return f"{type(exc).__name__}: {exc}"[:240]
+
+
+def ensure_fixture_docs(retriever: Retriever, items: list[dict], created: list[str] | None = None) -> list[str]:
+    """入库评估夹具文档，返回本次新建的 doc_id 列表（供结束时清理）。"""
+    if created is None:
+        created = []
     needed = {it.get("doc_id", "anubis") for it in items}
     changed = False
     for doc_id in sorted(needed):
@@ -33,9 +41,29 @@ def ensure_fixture_docs(retriever: Retriever, items: list[dict]) -> None:
                 save_file=False,
                 replace=True,
             )
+            created.append(doc_id)
             changed = True
     if changed:
         retriever.refresh()
+    return created
+
+
+def cleanup_fixture_docs(retriever: Retriever, created: list[str]) -> None:
+    """删除评估期间新建的夹具文档，避免污染生产文档库。"""
+    if not created:
+        return
+    changed = False
+    for doc_id in created:
+        try:
+            if retriever.store.delete_document(doc_id):
+                changed = True
+        except Exception:
+            logger.exception("清理评估夹具文档失败: %s", doc_id)
+    if changed:
+        try:
+            retriever.refresh()
+        except Exception:
+            logger.exception("清理评估夹具后刷新检索失败")
 
 
 class TokenCounter(logging.Handler):
@@ -70,115 +98,187 @@ def cited_pages(answer: str) -> set[int]:
 
 def run_single(retriever: Retriever) -> None:
     items = json.loads(EVAL_SET.read_text(encoding="utf-8"))
-    ensure_fixture_docs(retriever, items)
     counter = TokenCounter()
-    logging.getLogger("docqa.llm").addHandler(counter)
+    llm_logger = logging.getLogger("docqa.llm")
+    results: list[dict] = []
+    created: list[str] = []
+    try:
+        ensure_fixture_docs(retriever, items, created)
+        llm_logger.addHandler(counter)
+        for it in items:
+            doc_id = it.get("doc_id", "anubis")
+            t0 = time.perf_counter()
+            try:
+                hits = retriever.search(it["question"], doc_id=doc_id)
+                answer = chat(build_prompt(it["question"], hits))
+                elapsed = time.perf_counter() - t0
+                pages = cited_pages(answer)
 
-    results = []
-    for it in items:
-        doc_id = it.get("doc_id", "anubis")
-        t0 = time.perf_counter()
-        hits = retriever.search(it["question"], doc_id=doc_id)
-        answer = chat(build_prompt(it["question"], hits))
-        elapsed = time.perf_counter() - t0
-        pages = cited_pages(answer)
+                if it["type"] == "negative":
+                    ok_flag = any(k in answer for k in ("没有提到", "未提到", "未提及"))
+                    detail = "拒答" if ok_flag else "疑似编造"
+                else:
+                    answer_l = answer.lower()
+                    kw_ok = all(k.lower() in answer_l for k in it.get("keywords", []))
+                    any_keywords = it.get("keywords_any", [])
+                    if any_keywords:
+                        kw_ok = kw_ok and any(k.lower() in answer_l for k in any_keywords)
+                    cite_ok = bool(pages & set(it.get("pages", [])))
+                    ok_flag = kw_ok and cite_ok
+                    detail = f"关键{'✓' if kw_ok else '✗'} 引用{'✓' if cite_ok else '✗'}"
 
-        if it["type"] == "negative":
-            ok_flag = any(k in answer for k in ("没有提到", "未提到", "未提及"))
-            detail = "拒答" if ok_flag else "疑似编造"
-        else:
-            answer_l = answer.lower()
-            kw_ok = all(k.lower() in answer_l for k in it.get("keywords", []))
-            any_keywords = it.get("keywords_any", [])
-            if any_keywords:
-                kw_ok = kw_ok and any(k.lower() in answer_l for k in any_keywords)
-            cite_ok = bool(pages & set(it.get("pages", [])))
-            ok_flag = kw_ok and cite_ok
-            detail = f"关键{'✓' if kw_ok else '✗'} 引用{'✓' if cite_ok else '✗'}"
+                results.append(
+                    {
+                        "id": it["id"],
+                        "type": it["type"],
+                        "doc_id": doc_id,
+                        "question": it["question"],
+                        "passed": ok_flag,
+                        "detail": detail,
+                        "cited_pages": sorted(pages),
+                        "latency_s": round(elapsed, 2),
+                        "answer": answer,
+                    }
+                )
+                print(
+                    f"[{it['id']}] {'PASS' if ok_flag else 'FAIL'}  {detail}  引用={sorted(pages)}  {elapsed:.2f}s",
+                    flush=True,
+                )
+            except Exception as exc:
+                elapsed = round(time.perf_counter() - t0, 2)
+                logger.warning("评估项 %s 失败: %s", it.get("id"), exc)
+                detail = f"ERROR: {_short_err(exc)}"
+                results.append(
+                    {
+                        "id": it.get("id", "?"),
+                        "type": it.get("type", "positive"),
+                        "doc_id": doc_id,
+                        "question": it.get("question", ""),
+                        "passed": False,
+                        "detail": detail,
+                        "cited_pages": [],
+                        "latency_s": elapsed,
+                        "answer": "",
+                        "error": _short_err(exc),
+                    }
+                )
+                print(f"[{it.get('id', '?')}] ERROR  {detail}  {elapsed:.2f}s", flush=True)
 
-        results.append({"id": it["id"], "type": it["type"], "doc_id": doc_id, "question": it["question"],
-                        "passed": ok_flag, "detail": detail, "cited_pages": sorted(pages),
-                        "latency_s": round(elapsed, 2), "answer": answer})
-        print(f"[{it['id']}] {'PASS' if ok_flag else 'FAIL'}  {detail}  引用={sorted(pages)}  {elapsed:.2f}s", flush=True)
-
-    pos = [r for r in results if r["type"] == "positive"]
-    neg = [r for r in results if r["type"] == "negative"]
-    summary = {
-        "total": len(results),
-        "positive_passed": f"{sum(r['passed'] for r in pos)}/{len(pos)}",
-        "negative_passed": f"{sum(r['passed'] for r in neg)}/{len(neg)}",
-        "avg_latency_s": round(sum(r["latency_s"] for r in results) / len(results), 2),
-        "avg_prompt_tokens": round(counter.prompt_tokens / len(results)),
-        "avg_completion_tokens": round(counter.completion_tokens / len(results)),
-        "total_prompt_tokens": counter.prompt_tokens,
-        "total_completion_tokens": counter.completion_tokens,
-    }
-    REPORT.parent.mkdir(exist_ok=True)
-    REPORT.write_text(json.dumps({"summary": summary, "results": results}, ensure_ascii=False, indent=2), encoding="utf-8")
-    print("\n===== 汇总 =====")
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
-    print(f"报告已写入 {REPORT}")
+        pos = [r for r in results if r["type"] == "positive"]
+        neg = [r for r in results if r["type"] == "negative"]
+        n = len(results)
+        summary = {
+            "total": n,
+            "positive_passed": f"{sum(r['passed'] for r in pos)}/{len(pos)}",
+            "negative_passed": f"{sum(r['passed'] for r in neg)}/{len(neg)}",
+            "errors": sum(1 for r in results if "error" in r),
+            "avg_latency_s": round(sum(r["latency_s"] for r in results) / n, 2) if n else 0,
+            "avg_prompt_tokens": round(counter.prompt_tokens / n) if n else 0,
+            "avg_completion_tokens": round(counter.completion_tokens / n) if n else 0,
+            "total_prompt_tokens": counter.prompt_tokens,
+            "total_completion_tokens": counter.completion_tokens,
+        }
+        REPORT.parent.mkdir(exist_ok=True)
+        REPORT.write_text(
+            json.dumps({"summary": summary, "results": results}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        print("\n===== 汇总 =====")
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        print(f"报告已写入 {REPORT}")
+    finally:
+        llm_logger.removeHandler(counter)
+        cleanup_fixture_docs(retriever, created)
 
 
 def run_multiturn(retriever: Retriever) -> None:
     items = json.loads(MULTITURN_SET.read_text(encoding="utf-8"))
-    ensure_fixture_docs(retriever, items)
     counter = TokenCounter()
-    logging.getLogger("docqa.llm").addHandler(counter)
+    llm_logger = logging.getLogger("docqa.llm")
+    results: list[dict] = []
+    created: list[str] = []
+    try:
+        ensure_fixture_docs(retriever, items, created)
+        llm_logger.addHandler(counter)
+        for it in items:
+            doc_id = it.get("doc_id", "anubis")
+            history = it.get("history", [])
+            t0 = time.perf_counter()
+            try:
+                rewritten = rewrite_question(it["question"], history)
+                hits = retriever.search(rewritten, doc_id=doc_id)
+                answer = chat(build_prompt(rewritten, hits))
+                elapsed = time.perf_counter() - t0
+                pages = cited_pages(answer)
+                answer_l = answer.lower()
+                kw_ok = all(k.lower() in answer_l for k in it.get("keywords", []))
+                cite_ok = bool(pages & set(it.get("pages", [])))
+                ok_flag = kw_ok and cite_ok
+                detail = f"关键{'✓' if kw_ok else '✗'} 引用{'✓' if cite_ok else '✗'}"
+                results.append(
+                    {
+                        "id": it["id"],
+                        "doc_id": doc_id,
+                        "question": it["question"],
+                        "rewritten_query": rewritten,
+                        "rewritten_changed": rewritten != it["question"],
+                        "passed": ok_flag,
+                        "detail": detail,
+                        "cited_pages": sorted(pages),
+                        "latency_s": round(elapsed, 2),
+                        "answer": answer,
+                    }
+                )
+                print(
+                    f"[{it['id']}] {'PASS' if ok_flag else 'FAIL'}  {detail}  引用={sorted(pages)}  "
+                    f"改写={rewritten!r}  {elapsed:.2f}s",
+                    flush=True,
+                )
+            except Exception as exc:
+                elapsed = round(time.perf_counter() - t0, 2)
+                logger.warning("多轮评估项 %s 失败: %s", it.get("id"), exc)
+                detail = f"ERROR: {_short_err(exc)}"
+                results.append(
+                    {
+                        "id": it.get("id", "?"),
+                        "doc_id": doc_id,
+                        "question": it.get("question", ""),
+                        "rewritten_query": "",
+                        "rewritten_changed": False,
+                        "passed": False,
+                        "detail": detail,
+                        "cited_pages": [],
+                        "latency_s": elapsed,
+                        "answer": "",
+                        "error": _short_err(exc),
+                    }
+                )
+                print(f"[{it.get('id', '?')}] ERROR  {detail}  {elapsed:.2f}s", flush=True)
 
-    results = []
-    for it in items:
-        doc_id = it.get("doc_id", "anubis")
-        history = it.get("history", [])
-        t0 = time.perf_counter()
-        rewritten = rewrite_question(it["question"], history)
-        hits = retriever.search(rewritten, doc_id=doc_id)
-        answer = chat(build_prompt(rewritten, hits))
-        elapsed = time.perf_counter() - t0
-        pages = cited_pages(answer)
-        answer_l = answer.lower()
-        kw_ok = all(k.lower() in answer_l for k in it.get("keywords", []))
-        cite_ok = bool(pages & set(it.get("pages", [])))
-        ok_flag = kw_ok and cite_ok
-        detail = f"关键{'✓' if kw_ok else '✗'} 引用{'✓' if cite_ok else '✗'}"
-        results.append({
-            "id": it["id"],
-            "doc_id": doc_id,
-            "question": it["question"],
-            "rewritten_query": rewritten,
-            "rewritten_changed": rewritten != it["question"],
-            "passed": ok_flag,
-            "detail": detail,
-            "cited_pages": sorted(pages),
-            "latency_s": round(elapsed, 2),
-            "answer": answer,
-        })
-        print(
-            f"[{it['id']}] {'PASS' if ok_flag else 'FAIL'}  {detail}  引用={sorted(pages)}  "
-            f"改写={rewritten!r}  {elapsed:.2f}s",
-            flush=True,
+        n = len(results)
+        summary = {
+            "total": n,
+            "passed": f"{sum(r['passed'] for r in results)}/{n}",
+            "rewrite_changed": sum(r["rewritten_changed"] for r in results),
+            "errors": sum(1 for r in results if "error" in r),
+            "avg_latency_s": round(sum(r["latency_s"] for r in results) / n, 2) if n else 0,
+            # 含每轮改写调用 + 回答调用的总 token
+            "avg_prompt_tokens": round(counter.prompt_tokens / n) if n else 0,
+            "avg_completion_tokens": round(counter.completion_tokens / n) if n else 0,
+            "total_prompt_tokens": counter.prompt_tokens,
+            "total_completion_tokens": counter.completion_tokens,
+        }
+        MULTITURN_REPORT.parent.mkdir(exist_ok=True)
+        MULTITURN_REPORT.write_text(
+            json.dumps({"summary": summary, "results": results}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
         )
-
-    n = len(results)
-    summary = {
-        "total": n,
-        "passed": f"{sum(r['passed'] for r in results)}/{n}",
-        "rewrite_changed": sum(r["rewritten_changed"] for r in results),
-        "avg_latency_s": round(sum(r["latency_s"] for r in results) / n, 2) if n else 0,
-        # 含每轮改写调用 + 回答调用的总 token
-        "avg_prompt_tokens": round(counter.prompt_tokens / n) if n else 0,
-        "avg_completion_tokens": round(counter.completion_tokens / n) if n else 0,
-        "total_prompt_tokens": counter.prompt_tokens,
-        "total_completion_tokens": counter.completion_tokens,
-    }
-    MULTITURN_REPORT.parent.mkdir(exist_ok=True)
-    MULTITURN_REPORT.write_text(
-        json.dumps({"summary": summary, "results": results}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    print("\n===== 多轮汇总 =====")
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
-    print(f"报告已写入 {MULTITURN_REPORT}")
+        print("\n===== 多轮汇总 =====")
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        print(f"报告已写入 {MULTITURN_REPORT}")
+    finally:
+        llm_logger.removeHandler(counter)
+        cleanup_fixture_docs(retriever, created)
 
 
 def main() -> None:

@@ -53,14 +53,19 @@ def chat(prompt: str) -> str:
             elif resp.status_code >= 400:
                 raise LLMError(f"HTTP {resp.status_code}: {resp.text[:200]}")
             else:
-                data = resp.json()
+                try:
+                    data = resp.json()
+                    content = data["choices"][0]["message"]["content"]
+                except (ValueError, KeyError, IndexError, TypeError) as exc:
+                    logger.warning("响应解析失败 attempt=%d: %s", attempt, exc)
+                    raise LLMError(f"响应解析失败: {exc}") from exc
                 u = data.get("usage", {})
                 logger.info(
                     "ok attempt=%d model=%s prompt_tokens=%d completion_tokens=%d elapsed=%.2fs",
                     attempt, data.get("model", settings.deepseek_model),
                     u.get("prompt_tokens", 0), u.get("completion_tokens", 0), elapsed,
                 )
-                return data["choices"][0]["message"]["content"]
+                return content
 
         if attempt < settings.max_retries:
             wait = 2 ** (attempt - 1)
@@ -81,25 +86,41 @@ def chat_stream(prompt: str) -> Iterator[str]:
     start = time.perf_counter()
     usage: dict = {}
 
-    with httpx.stream("POST", settings.base_url, headers=headers, json=payload, timeout=settings.timeout) as resp:
-        if resp.status_code in (401, 403):
-            raise LLMAuthError(f"API key 无效或无权限 (HTTP {resp.status_code})")
-        if resp.status_code >= 400:
-            resp.read()
-            raise LLMError(f"HTTP {resp.status_code}: {resp.text[:200]}")
+    try:
+        with httpx.stream("POST", settings.base_url, headers=headers, json=payload, timeout=settings.timeout) as resp:
+            if resp.status_code in (401, 403):
+                raise LLMAuthError(f"API key 无效或无权限 (HTTP {resp.status_code})")
+            if resp.status_code >= 400:
+                resp.read()
+                raise LLMError(f"HTTP {resp.status_code}: {resp.text[:200]}")
 
-        for line in resp.iter_lines():
-            if not line.startswith("data: "):
-                continue
-            data_str = line[6:].strip()
-            if data_str == "[DONE]":
-                break
-            chunk = json.loads(data_str)
-            if chunk.get("usage"):
-                usage = chunk["usage"]
-            choices = chunk.get("choices") or []
-            if choices and choices[0]["delta"].get("content"):
-                yield choices[0]["delta"]["content"]
+            for line in resp.iter_lines():
+                if not line.startswith("data: "):
+                    continue
+                data_str = line[6:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data_str)
+                except (ValueError, TypeError) as exc:
+                    raise LLMError("流式响应解析失败") from exc
+                if not isinstance(chunk, dict):
+                    raise LLMError("流式响应格式异常")
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
+                choices = chunk.get("choices") or []
+                if choices:
+                    delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+                    if isinstance(delta, dict) and delta.get("content"):
+                        yield delta["content"]
+    except LLMError:
+        raise
+    except httpx.HTTPError as exc:
+        logger.warning("stream network error: %s", exc)
+        raise LLMError(f"流式调用网络异常: {exc}") from exc
+    except Exception as exc:
+        logger.exception("stream unexpected error")
+        raise LLMError(f"流式调用异常: {exc}") from exc
 
     elapsed = time.perf_counter() - start
     logger.info(

@@ -152,3 +152,59 @@ def test_chat_stream_auth_error(monkeypatch):
     monkeypatch.setattr(llm.httpx, "stream", lambda *a, **k: FakeStream(401, text="unauthorized"))
     with pytest.raises(llm.LLMAuthError):
         list(llm.chat_stream("q"))
+
+
+class ErrorMidStream(FakeStream):
+    def iter_lines(self):
+        yield 'data: {"choices":[{"delta":{"content":"半"}}]}'
+        raise httpx.ReadError("broken pipe")
+
+
+def test_chat_stream_network_error_becomes_llm_error(monkeypatch):
+    def boom(*args, **kwargs):
+        raise httpx.ConnectTimeout("connect timeout")
+
+    monkeypatch.setattr(llm.httpx, "stream", boom)
+    with pytest.raises(llm.LLMError, match="网络异常"):
+        list(llm.chat_stream("q"))
+
+
+def test_chat_stream_midstream_network_error_becomes_llm_error(monkeypatch):
+    monkeypatch.setattr(llm.httpx, "stream", lambda *a, **k: ErrorMidStream(200))
+
+    it = llm.chat_stream("q")
+    assert next(it) == "半"
+    with pytest.raises(llm.LLMError, match="网络异常"):
+        next(it)
+
+
+def test_chat_stream_bad_json_becomes_llm_error(monkeypatch):
+    lines = ["data: not-a-json"]
+    monkeypatch.setattr(llm.httpx, "stream", lambda *a, **k: FakeStream(200, lines))
+    with pytest.raises(llm.LLMError, match="解析失败"):
+        list(llm.chat_stream("q"))
+
+
+def test_chat_stream_non_dict_chunk_becomes_llm_error(monkeypatch):
+    lines = ["data: []"]
+    monkeypatch.setattr(llm.httpx, "stream", lambda *a, **k: FakeStream(200, lines))
+    with pytest.raises(llm.LLMError, match="格式异常"):
+        list(llm.chat_stream("q"))
+
+
+def test_chat_stream_ignores_missing_delta_fields(monkeypatch):
+    lines = [
+        'data: {"choices":[{"delta":{}}]}',
+        'data: {"choices":[]}',
+        'data: {"choices":[{"delta":{"content":"好"}}]}',
+        "data: [DONE]",
+    ]
+    monkeypatch.setattr(llm.httpx, "stream", lambda *a, **k: FakeStream(200, lines))
+    assert list(llm.chat_stream("q")) == ["好"]
+
+
+def test_chat_malformed_response_becomes_llm_error(monkeypatch):
+    monkeypatch.setattr(llm.httpx, "post", lambda *a, **k: FakeResponse(200, {"choices": []}))
+    monkeypatch.setattr(settings, "max_retries", 1)
+    with pytest.raises(llm.LLMError, match="响应解析失败"):
+        llm.chat("q")

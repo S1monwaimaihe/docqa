@@ -1,11 +1,12 @@
 import json
-import os
 import re
 import sqlite3
 import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+
+from config import settings
 
 
 def _now() -> str:
@@ -38,7 +39,7 @@ class ConversationStore:
     """会话与消息持久化（SQLite，默认与文档注册表共用 data/registry.sqlite）。"""
 
     def __init__(self, path: str | None = None) -> None:
-        raw = path or os.environ.get("DOCQA_REGISTRY", "data/registry.sqlite")
+        raw = path or settings.docqa_registry
         self.path = raw
         if raw == ":memory:":
             self._db = sqlite3.connect(":memory:", check_same_thread=False)

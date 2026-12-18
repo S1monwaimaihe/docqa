@@ -1,4 +1,3 @@
-import os
 import sqlite3
 import threading
 import time
@@ -6,6 +5,8 @@ import uuid
 from pathlib import Path
 
 from qdrant_client import QdrantClient, models
+
+from config import settings
 from qdrant_client.models import FieldCondition, Filter, MatchAny, MatchValue, PayloadSchemaType, PointStruct, VectorParams
 
 EMBED_DIM = 512
@@ -32,8 +33,8 @@ class DocumentStore:
         client: QdrantClient | None = None,
         registry_path: str | None = None,
     ) -> None:
-        self.url = url or os.environ.get("QDRANT_URL", "http://localhost:6333")
-        self.collection = collection or os.environ.get("QDRANT_COLLECTION", DEFAULT_COLLECTION)
+        self.url = url or settings.qdrant_url
+        self.collection = collection or settings.qdrant_collection
         if client is not None:
             self.client = client
             self._is_remote = False
@@ -48,7 +49,7 @@ class DocumentStore:
             self.client = QdrantClient(path=self.url)
             self._is_remote = False
 
-        reg = registry_path or os.environ.get("DOCQA_REGISTRY", "data/registry.sqlite")
+        reg = registry_path or settings.docqa_registry
         self.registry_path = reg
         self._lock = threading.RLock()
         if reg == ":memory:" or self.url == ":memory:":

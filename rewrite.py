@@ -1,7 +1,7 @@
 import logging
-import os
 import re
 
+from config import settings
 from llm import LLMError, chat
 
 logger = logging.getLogger("docqa.rewrite")
@@ -12,7 +12,7 @@ HISTORY_LIMIT = 6
 
 
 def rewrite_enabled() -> bool:
-    return os.environ.get("USE_QUERY_REWRITE", "1").strip().lower() not in ("0", "false", "off", "no")
+    return bool(settings.use_query_rewrite)
 
 
 def build_rewrite_prompt(question: str, history: list[dict]) -> str:

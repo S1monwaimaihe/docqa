@@ -44,8 +44,8 @@ def test_rewrite_skips_without_history(monkeypatch):
     assert rewrite.rewrite_question("CT-001 是什么？", []) == "CT-001 是什么？"
 
 
-def test_rewrite_disabled_by_env(monkeypatch):
-    monkeypatch.setenv("USE_QUERY_REWRITE", "0")
+def test_rewrite_disabled_by_settings(monkeypatch):
+    monkeypatch.setattr(rewrite.settings, "use_query_rewrite", False)
 
     def boom(prompt):
         raise AssertionError("关闭时不应调用 LLM")

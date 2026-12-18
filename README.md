@@ -19,7 +19,7 @@ uv run python build_index.py       # 把默认 Anubis PDF 入库到 Qdrant（doc
 uv run uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
-浏览器打开 http://127.0.0.1:8000 即可选择/上传文档并提问。默认连接 `QDRANT_URL=http://localhost:6333`，可用环境变量覆盖 `QDRANT_URL`、`QDRANT_COLLECTION`；不想用 Docker 时也可设 `QDRANT_URL=data/qdrant_local` 使用 Qdrant 嵌入式本地目录（仅适合临时调试）。
+浏览器打开 http://127.0.0.1:8000 即可选择/上传文档并提问。默认连接 `QDRANT_URL=http://localhost:6333`；`QDRANT_URL`、`QDRANT_COLLECTION`、`DOCQA_REGISTRY`、`USE_QUERY_REWRITE`、`USE_RERANKER` 均可在 `.env` 或环境变量中覆盖（环境变量优先）。不想用 Docker 时也可设 `QDRANT_URL=data/qdrant_local` 使用 Qdrant 嵌入式本地目录（仅适合临时调试）。
 
 ### Docker 运行
 
@@ -46,31 +46,31 @@ docker compose exec docqa uv run --no-sync python build_index.py
 ### 测试与评估
 
 ```powershell
-uv run pytest -q                # 53 passed：test_rag 14 / test_store 3 / test_conversation 3 / test_rewrite 7 / test_llm 8 / test_api 18
+uv run pytest -q                # 65 passed：test_rag 15 / test_store 3 / test_conversation 3 / test_rewrite 7 / test_llm 14 / test_api 19 / test_config 2 / test_eval 2
 uv run python eval.py           # 单轮评估集 45 题（37 正例 + 8 负例，跨 anubis / orion），写 data/eval_report.json
 uv run python eval.py --multiturn  # 多轮改写评估集 8 题，写 data/eval_multiturn_report.json
 ```
 
 持续集成：`.github/workflows/ci.yml` 在每次 push / PR 到 `main` 时自动执行 `uv sync --frozen` 与 `uv run pytest -q`（测试用 dummy `DEEPSEEK_API_KEY`，Qdrant 用 `:memory:` 模式，无需外部服务、不调用真实模型）。
 
-最近一次单轮评估（2026-12-18，模型 `deepseek-flash`）：
+最近一次单轮评估（2026-12-18，模型 `deepseek-flash`，P0 加固后）：
 
 | 指标 | 结果 |
 |---|---|
-| 正例 / 负例通过 | 37/37、8/8 |
-| 平均延迟 | 1.76 s |
-| 平均 tokens | prompt 661 / completion 261（45 题合计 29736 / 11759） |
-| 与 W2 全文基线相比 | prompt 约 19.7k → 661（约 -97%） |
+| 正例 / 负例通过 | 37/37、8/8（errors 0） |
+| 平均延迟 | 4.95 s（受上游网络波动影响） |
+| 平均 tokens | prompt 708 / completion 239（45 题合计 31851 / 10762） |
+| 与 W2 全文基线相比 | prompt 约 19.7k → 708（约 -96%） |
 
 多轮评估（`eval_multiturn.json`，8 题：跨 CT/T 条目、跨 anubis/orion 文档、追问「它 / 那 CT-012 呢 / 负责它的团队」）：
 
 | 指标 | 结果 |
 |---|---|
-| 通过 | 8/8（8 题均触发改写） |
-| 平均延迟 | 2.73 s（含改写调用 + 回答调用） |
-| 平均 tokens | prompt 795 / completion 292（合计 6362 / 2336，含改写 Prompt） |
+| 通过 | 8/8（8 题均触发改写，errors 0） |
+| 平均延迟 | 6.20 s（含改写调用 + 回答调用，受上游网络波动影响） |
+| 平均 tokens | prompt 838 / completion 260（合计 6703 / 2079，含改写 Prompt） |
 
-> 多文档评估使用 `fixtures/orion.pdf`（两页英文模拟文档，`doc_id=orion`），由 `eval.py` 自动入库；其中包含跨文档隔离负例（在 orion 文档下询问 CT-001 应拒答）和同页冲突负例。
+> 多文档评估使用 `fixtures/orion.pdf`（两页英文模拟文档，`doc_id=orion`），由 `eval.py` 临时入库并在评估结束（含失败/异常）时自动清理，不会污染现有文档库；评估中单题 LLM 异常会记为 `ERROR` 并继续后续题目。
 
 检索离线对比（32 个正例，按目标页是否在 top-k）：纯向量 `hit@1 0.969 / hit@4 1.000 / MRR 0.984`；向量 + BM25 RRF `hit@1 0.969 / hit@4 1.000 / MRR 0.984`。混合检索在字面查询上把正确页从第 2 提到第 1（如「从B黑屋门口柱子跳投B外火的是哪个条目」→ 第 29 页），但在目录类问题上可能让封面页挤到第一，整体 top-4 召回不变，作为字面兜底保留。
 
@@ -126,10 +126,10 @@ data/uploads/（上传 PDF）  data/registry.sqlite（文档注册表 + 会话/�
 
 后续可继续演进（非当前范围）：
 
+- 多 worker / 多副本部署（当前检索状态在单进程内用 `RLock` 串行化；多进程需共享缓存失效或按版本重建）
+- 生产鉴权、按 IP 限流、多租户隔离、上传异步化与病毒/PDF 炸弹防护（当前仅校验 `%PDF-` 魔数与 50MB 上限）
 - 条目级/父子块切块与精确段落高亮（当前摘录定位到整页原文中的相关行/片段）
-- 文档数较大时的后台异步入库/进度查询（当前上传为同步返回，上限 50MB）
 - Qdrant 稀疏向量原生混合检索、rerank 精排重新评估（当前可选、默认关闭）
-- 用户鉴权、限流与多租户隔离
 - 回答反馈（👍/👎）回流评估集
 
 ## 进度
@@ -162,3 +162,4 @@ data/uploads/（上传 PDF）  data/registry.sqlite（文档注册表 + 会话/�
 - 2026-12-17 A3 重排序实验：`rag.py` 支持可选 CrossEncoder 重排序（`BAAI/bge-reranker-base`，粗召回 top-15 → 精排，`USE_RERANKER` 开关，默认关闭）；离线对比纯重排使 hit@1 0.969→0.844、MRR 0.984→0.917 且增加约 1.4s/次 CPU 延迟，决定不默认启用；测试增至 24 passed；模型缓存到本地 HF 缓存
 - 2026-12-17 A4 多文档与 Qdrant：新增 `store.py`（Qdrant v1.20.4 + SQLite 注册表）、`ingest.py`；`build_index.py` 改为通用入库 CLI（`--pdf/--doc-id`）；`rag.py` 改查 Qdrant 并支持 `doc_id` 过滤；`app.py` 新增 `/documents` 上传/列表/删除接口与 `/ask` 的 `doc_id`；网页端支持选择/上传/删除文档与文件名级引用；`docker-compose.yml` 新增 `qdrant` 服务；测试 31 passed；评估集扩到 45 题（37 正例 + 8 负例，含 `fixtures/orion.pdf` 多文档与跨文档负例）全过；Docker 镜像 2.18 GB 重建并端到端验证
 - 2026-12-18 C 多轮对话与引用验证：新增 `conversation.py`（SQLite sessions/messages）、`rewrite.py`（最近 3 轮改写 + 失败/空/超长回退 + `USE_QUERY_REWRITE` 开关）；`rag.py` 新增 `select_excerpt`（命中行 + 向后扩展上下文 ≤180 字、字符偏移）；`store.py` 新增 `get_page`（Qdrant 按 `doc_id+page` 取原文）；`app.py` 新增 `/sessions` CRUD、`/documents/{id}/pages/{page}`、`/ask`/SSE `session_id` 与 `rewritten_query`/`query` 事件，成功后落库消息（流式仅在完成时写）；`static/index.html` 升级聊天式多轮界面、会话下拉/新对话/删除、安全 Markdown、引用 chip 弹层原文 `<mark>` 高亮、历史回放；测试 53 passed（含真实调用 `rewrite_question -> rewrite.chat` 的集成测试：首轮不调用、追问调用并清洗、`LLMError` 回退、流式 query 事件与检索用改写问题）；新增 `eval_multiturn.json` 8 题（`eval.py --multiturn`）8/8 通过（含改写调用平均延迟 2.73s/tokens prompt 795+completion 292），单轮 45 题维持 37/37 + 8/8
+- 2026-12-18 P0 加固：配置收口到 `config.Settings`（`.env` 对 Qdrant/registry/改写/重排开关全部生效）；`llm.py` 流式网络/JSON/缺字段异常统一转 `LLMError`、`app.py` 未预期异常也发安全 `error` 事件；`Retriever` 增加 `RLock`/原子刷新并补并发失败保护测试；`build_prompt` 加提示注入防护声明、上传加 `%PDF-` 魔数校验；Qdrant 端口改为仅绑定 `127.0.0.1:6333`；`eval.py` 结束自动清理 `orion` 夹具、单题异常记 `ERROR` 不中断并移除 token 统计 handler；清理 `ask.py/qa.py/rag_qa.py/probe_pdf.py` 与遗留 `data/index.json`/`embeddings.npy`；测试 65 passed；单轮 45 题 37/37 + 8/8、多轮 8 题 8/8（errors 0），评估后文档库仅保留原有 2 个文档
