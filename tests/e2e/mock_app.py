@@ -1,0 +1,90 @@
+"""E2E 专用服务端：复用真实 FastAPI 应用，仅替换模型/检索/LLM 为确定性桩。"""
+
+import time
+
+import app as app_mod
+from conversation import ConversationStore
+from store import DocumentStore
+from tests.helpers import FakeEmbedModel
+
+SEED_TEXT = "CT-001 手枪局 | Navi清A外-41\n原始笔记\n原站战术图 1 / 1"
+
+
+class FakeRetriever:
+    def __init__(self) -> None:
+        self.store = DocumentStore(url=":memory:", collection="e2e_chunks", registry_path=":memory:")
+        self.model = FakeEmbedModel()
+        self.chunks: list[dict] = []
+        self._seed()
+        self.refresh()
+
+    def _seed(self) -> None:
+        doc = {
+            "id": "anubis",
+            "filename": "anubis-demo.pdf",
+            "sha256": "seed-sha",
+            "pages": 1,
+            "chunks": 1,
+            "created_at": "2026-12-18T00:00:00+00:00",
+        }
+        chunk = {"page": 1, "text": SEED_TEXT, "kind": "detail", "codes": ["CT-001"]}
+        self.store.upsert_document(doc, [chunk], self.model.encode([SEED_TEXT]))
+
+    def refresh(self) -> None:
+        self.chunks = self.store.scroll_chunks()
+
+    def search(self, question: str, doc_id: str | None = None) -> list[dict]:
+        chunks = self.store.scroll_chunks(doc_id) or self.store.scroll_chunks()
+        if not chunks:
+            return []
+        c = chunks[0]
+        text = c["text"]
+        excerpt = text[:180]
+        return [
+            {
+                "page": c["page"],
+                "text": text,
+                "score": 0.016393,
+                "vector_score": 1.0,
+                "fusion_score": 0.016393,
+                "rerank_score": None,
+                "doc_id": c["doc_id"],
+                "filename": c["filename"],
+                "excerpt": excerpt,
+                "excerpt_start": 0,
+                "excerpt_end": len(excerpt),
+            }
+        ]
+
+    def close(self) -> None:
+        self.store.close()
+
+
+def fake_chat(prompt: str) -> str:
+    return "这是示例回答：**Navi清A外-41**。[anubis-demo.pdf 第1页]"
+
+
+def fake_chat_stream(prompt: str):
+    if "慢速" in prompt:
+        for part in ["慢速", "生成", "测试", "片段", "一", "二", "三", "四", "五", "六"]:
+            time.sleep(0.35)
+            yield part
+        return
+    for part in ["示例回答：", "**Navi清A外-41**", "。[anubis-demo.pdf 第1页]"]:
+        time.sleep(0.05)
+        yield part
+
+
+def fake_rewrite(question: str, history: list[dict]) -> str:
+    if "它属于哪一方" in question:
+        return "CT-001 属于哪一方？"
+    return question
+
+
+app_mod.Retriever = FakeRetriever
+app_mod.ConversationStore = lambda: ConversationStore(":memory:")
+app_mod.chat = fake_chat
+app_mod.chat_stream = fake_chat_stream
+app_mod.rewrite_question = fake_rewrite
+
+app = app_mod.app

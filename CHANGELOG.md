@@ -399,3 +399,36 @@ curl http://localhost:8000/health
 - `QDRANT_TEST_URL=http://127.0.0.1:6333 uv run pytest -q --cov=. --cov-report=term --cov-fail-under=80` → **80 passed**，覆盖率 **90.43%**（未设 `QDRANT_TEST_URL` 时 79 passed / 1 skipped）
 - 测试分布：test_rag 15 / test_store 8 / test_conversation 4 / test_rewrite 7 / test_llm 14 / test_api 24 / test_config 2 / test_eval 3 / test_metrics 2 / test_qdrant_integration 1
 - Docker 重建后验证：`docqa` healthy、文档/会话保留；`/ready`、`/metrics`、`PATCH /sessions/{id}`、首页新控件与 `Cache-Control: no-cache` 生效；日志轮转配置生效
+
+---
+
+## 13. 前端 E2E 上线与 mypy 类型检查（2026-12-18 继续）
+
+### 前端 E2E（Playwright）
+
+- 新增 `e2e/conftest.py`：函数级启动真实 FastAPI 应用子进程（`uvicorn tests.e2e.mock_app:app`，cwd 临时目录隔离 `data/uploads`，随机端口），session 级启动真实 Chrome（`E2E_BROWSER_CHANNEL` 默认 `chrome`；为空时用 Playwright 自带 Chromium）；上下文授予剪贴板读写权限。
+- 新增 `tests/e2e/mock_app.py`：复用生产 `app.py` 的完整路由/SSE/会话/上传逻辑，仅替换 `Retriever`（内存 Qdrant + `FakeEmbedModel`，预置 `anubis-demo.pdf` 种子文档）、`chat/chat_stream`（确定性回答；含“慢速”分片用于停止生成测试）与 `rewrite_question`（把“它属于哪一方？”改写为“CT-001 属于哪一方？”）。
+- 新增 `e2e/test_ui.py` 4 个场景（**4 passed**）：
+  1. `test_chat_citation_highlight_turn_rewrite_replay_and_copy`：首屏文档加载、流式问答、来源 chip 综合分、点击引用弹层 `<mark>` 高亮、复制回答并校验剪贴板、多轮追问“检索理解为”、新对话/历史会话回放 4 条消息与引用恢复；
+  2. `test_rename_and_delete_session`：重命名会话（`PATCH`）与删除会话；
+  3. `test_upload_progress_and_delete_document`：PDF 上传（XHR 进度 → 完成）、自动选中新文档、文档 chip 删除；
+  4. `test_stop_generation`：慢速流式输出时点击“停止”，显示“已停止生成”、流式状态清除、可继续提问。
+- CI 接入：`.github/workflows/ci.yml` 在覆盖率步骤后新增 `Run frontend E2E (Playwright)`；若 runner 无 `google-chrome`，自动 `playwright install --with-deps chromium` 并清空 `E2E_BROWSER_CHANNEL` 使用自带浏览器。
+- 依赖：dev 新增 `playwright`；本地使用系统 Chrome。
+
+### mypy 类型检查
+
+- dev 新增 `mypy`（2.5.0）；`pyproject.toml` 增加 `[tool.mypy]`：检查 11 个生产模块（app/config/constants/conversation/ingest/llm/log/metrics/rag/rewrite/store），开启 `check_untyped_defs`、`no_implicit_optional`、`warn_unused_ignores`。
+- 修复 7 处类型问题：
+  - `config.py`：pydantic-settings 动态注入参数 → `Settings()` 加 `type: ignore[call-arg]`；
+  - `store.py`：`vectors` 使用 `isinstance(VectorParams/dict)` 收窄；`PointStruct` 向量 `cast(Any, vector)`；`upsert_document` 返回前校验注册表存在；`Filter(must/must_not)` 使用 `list[Any]`；
+  - `app.py`：`ask()` 落库前 `conv = _require_conversations()` 消除 Optional。
+- 结果：`uv run mypy` → **Success: no issues found in 11 source files**；已加入 CI（`ruff` 之后、pytest 之前）。
+
+### 验证
+
+- `uv run ruff check .` → `All checks passed!`
+- `uv run mypy` → `Success: no issues found in 11 source files`
+- `QDRANT_TEST_URL=http://127.0.0.1:6333 uv run pytest -q --cov=. --cov-fail-under=80` → 80 passed
+- `uv run pytest -q e2e --no-cov` → **4 passed**（本机 Chrome headless）
+- Docker 镜像重建并验证健康；CI 触发后验证含 ruff/mypy/pytest+coverage/Playwright E2E 全链路结果

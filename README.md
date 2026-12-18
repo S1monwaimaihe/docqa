@@ -47,13 +47,17 @@ docker compose exec docqa uv run --no-sync python build_index.py
 
 ```powershell
 uv run ruff check .             # 代码检查（E/F/I 规则）
+uv run mypy                     # 类型检查（11 个生产模块，check_untyped_defs）
 $env:QDRANT_TEST_URL="http://localhost:6333"; uv run pytest -q
 # 80 passed（含 1 个真实 Qdrant 集成测试）；未设置 QDRANT_TEST_URL 时为 79 passed, 1 skipped
+uv run pytest -q e2e --no-cov   # Playwright 前端 E2E（4 passed，需本机 Chrome；可用 E2E_BROWSER_CHANNEL 指定）
 uv run python eval.py           # 单轮评估集 45 题（37 正例 + 8 负例，跨 anubis / orion），写 data/eval_report.json
 uv run python eval.py --multiturn  # 多轮改写评估集 8 题，写 data/eval_multiturn_report.json
 ```
 
-持续集成：`.github/workflows/ci.yml` 在每次 push / PR 到 `main` 时启动 `qdrant/qdrant:v1.20.4` service，执行 `uv sync --frozen` → `uv run ruff check .` → `uv run pytest -q --cov=. --cov-fail-under=80`（dummy `DEEPSEEK_API_KEY`、不调用真实模型；覆盖率门槛 80%，当前 90.4%）。
+持续集成：`.github/workflows/ci.yml` 在每次 push / PR 到 `main` 时启动 `qdrant/qdrant:v1.20.4` service，执行 `uv sync --frozen` → `uv run ruff check .` → `uv run mypy` → `uv run pytest -q --cov=. --cov-fail-under=80` → Playwright E2E `uv run pytest -q e2e --no-cov`（dummy `DEEPSEEK_API_KEY`、不调用真实模型；覆盖率门槛 80%，当前 90.4%）。
+
+**前端 E2E（`e2e/`）**：`tests/e2e/mock_app.py` 启动真实 FastAPI 应用（仅把 Retriever / LLM / 改写替换为确定性桩），Playwright 在真实 Chrome 中覆盖：首屏文档加载与引用弹层 `<mark>` 高亮、复制回答、多轮追问改写提示、历史会话回放与引用恢复、会话重命名/删除、上传进度与文档删除、停止生成及停止后继续提问。CI 若 runner 未自带 Chrome，会自动 `playwright install --with-deps chromium` 并切换浏览器。
 
 最近一次单轮评估（2026-12-18，模型 `deepseek-flash`，P0 加固后）：
 
@@ -185,3 +189,4 @@ data/uploads/（上传 PDF）  data/registry.sqlite（文档注册表 + 会话/�
 - 2026-12-18 P0 加固：配置收口到 `config.Settings`（`.env` 对 Qdrant/registry/改写/重排开关全部生效）；`llm.py` 流式网络/JSON/缺字段异常统一转 `LLMError`、`app.py` 未预期异常也发安全 `error` 事件；`Retriever` 增加 `RLock`/原子刷新并补并发失败保护测试；`build_prompt` 加提示注入防护声明、上传加 `%PDF-` 魔数校验；Qdrant 端口改为仅绑定 `127.0.0.1:6333`；`eval.py` 结束自动清理 `orion` 夹具、单题异常记 `ERROR` 不中断并移除 token 统计 handler；清理 `ask.py/qa.py/rag_qa.py/probe_pdf.py` 与遗留 `data/index.json`/`embeddings.npy`；测试 65 passed；单轮 45 题 37/37 + 8/8、多轮 8 题 8/8（errors 0），评估后文档库仅保留原有 2 个文档
 - 2026-12-18 P1 工程加固：新增 `constants.py` 收敛 `EMBED_MODEL/EMBED_DIM/RERANK_MODEL/INDEX_SCHEMA_VERSION/ID_RE`；`store.py` 增加 `index_meta` 元数据/维度校验与 `--recreate`、写入/删除失败回滚旧向量、payload 索引失败记录 warning、`close()`；`rag.py` 拆分最终排序分与 `vector_score/fusion_score/rerank_score`，`app.py` 抽取共用 `_prepare_ask` 并在 lifespan 关闭资源；前端引用高亮优先后端偏移校验再回退 `indexOf`、chip 显示综合分；测试抽出 `tests/helpers.py` 并新增存储元数据/回滚/索引告警/lifecycle 测试，共 71 passed；README 补充 Docker 开启 reranker 缓存命令
 - 2026-12-18 P2 体验/可观测性/质量门禁：新增 `metrics.py`、`GET /metrics`、`GET /ready`、`X-Request-ID` 与访问日志中间件、`PATCH /sessions/{id}` 重命名、首页 `no-cache`；前端新增停止生成（AbortController）、复制回答、会话重命名、上传进度、代码块/链接 Markdown、键盘可访问性与 focus 样式；评估关键词比较忽略空白/大小写；dev 依赖新增 `ruff`、`pytest-cov`，CI 增加 Qdrant service 容器 + ruff + 覆盖率门槛 80%（实测 90.4%）；新增真实 Qdrant 集成测试 `tests/test_qdrant_integration.py`；compose 日志轮转 10MB×3；测试 80 passed（未设 `QDRANT_TEST_URL` 时 79 passed / 1 skipped）
+- 2026-12-18 P2 续：前端 Playwright E2E 上线（`e2e/test_ui.py` 4 个场景 + `tests/e2e/mock_app.py` 真实 FastAPI 桩服务），接入 CI 独立步骤（无 Chrome 自动装 Chromium）；接入 mypy 类型检查（`pyproject.toml` 配置 11 个生产模块，`check_untyped_defs/no_implicit_optional/warn_unused_ignores`，修复 store/config/app 7 处类型问题后 `Success: no issues found`），并加入 CI lint 之后执行；`e2e` 默认不在 `tests/` testpaths 中，独立运行

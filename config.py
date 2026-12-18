@@ -22,4 +22,4 @@ class Settings(BaseSettings):
     use_reranker: bool = False
 
 
-settings = Settings()
+settings = Settings()  # type: ignore[call-arg]

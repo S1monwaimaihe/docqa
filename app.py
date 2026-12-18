@@ -370,9 +370,10 @@ def ask(req: AskRequest) -> AskResponse:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     sources = [Source(**_source_dict(h)) for h in hits]
     if req.session_id:
+        conv = _require_conversations()
         # 先校验会话仍存在（add_turn 内部也会检查，这里转成 404）
         try:
-            conversations.add_turn(
+            conv.add_turn(
                 req.session_id,
                 req.question,
                 answer,

@@ -4,6 +4,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import Any, cast
 
 from qdrant_client import QdrantClient, models
 from qdrant_client.models import (
@@ -107,12 +108,11 @@ class DocumentStore:
         try:
             info = self.client.get_collection(self.collection)
             vectors = info.config.params.vectors
-            if hasattr(vectors, "size"):
+            if isinstance(vectors, VectorParams):
                 return int(vectors.size)
             if isinstance(vectors, dict) and vectors:
                 first = next(iter(vectors.values()))
-                size = getattr(first, "size", None)
-                return int(size) if size is not None else None
+                return int(first.size)
         except Exception as exc:
             logger.warning("读取 Qdrant 集合信息失败 collection=%s: %s", self.collection, exc)
         return None
@@ -256,7 +256,7 @@ class DocumentStore:
                 vector = rec.vector
                 if vector is None:
                     continue
-                points.append(PointStruct(id=rec.id, vector=vector, payload=rec.payload or {}))
+                points.append(PointStruct(id=rec.id, vector=cast(Any, vector), payload=rec.payload or {}))
             if offset is None:
                 break
         return points
@@ -327,7 +327,10 @@ class DocumentStore:
                     pass
                 self._restore_points(doc_id, old_points)
                 raise
-        return self.get_document(doc_id)
+        saved = self.get_document(doc_id)
+        if saved is None:
+            raise RuntimeError(f"写入后未找到文档注册信息: {doc_id}")
+        return saved
 
     def delete_document(self, doc_id: str) -> bool:
         with self._lock:
@@ -434,8 +437,8 @@ class DocumentStore:
         exclude_kinds: list[str] | None = None,
         codes: list[str] | None = None,
     ) -> list[dict]:
-        must = []
-        must_not = []
+        must: list[Any] = []
+        must_not: list[Any] = []
         if doc_id:
             must.append(FieldCondition(key="doc_id", match=MatchValue(value=doc_id)))
         if codes:
