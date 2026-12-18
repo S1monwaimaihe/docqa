@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 
 from conversation import ConversationStore
@@ -74,3 +76,40 @@ def test_title_truncated_and_multiple_sessions_order():
     assert cs.get_session(s2["id"])["title"].endswith("…")
     assert len(cs.get_session(s2["id"])["title"]) == 25
     assert [x["id"] for x in cs.list_sessions()] == [s2["id"], s1["id"]]
+
+
+def test_conversation_migrates_legacy_schema(tmp_path):
+    dbpath = tmp_path / "legacy.sqlite"
+    db = sqlite3.connect(dbpath)
+    db.execute(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+    )
+    db.execute(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, "
+        "content TEXT NOT NULL, rewritten_query TEXT, doc_id TEXT, sources_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL)"
+    )
+    db.execute("INSERT INTO sessions VALUES ('s1', '旧会话', 't0', 't0')")
+    db.execute(
+        "INSERT INTO messages(session_id, role, content, rewritten_query, doc_id, sources_json, created_at) "
+        "VALUES ('s1', 'user', '旧问题', NULL, NULL, '[]', 't0')"
+    )
+    db.commit()
+    db.close()
+
+    cs = ConversationStore(str(dbpath))
+    try:
+        assert cs.schema_version() == 1
+        assert cs.get_session("s1")["title"] == "旧会话"
+        assert [m["content"] for m in cs.list_messages("s1")] == ["旧问题"]
+        renamed = cs.rename_session("s1", "迁移后的标题")
+        assert renamed is not None and renamed["title"] == "迁移后的标题"
+        assert cs._db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    finally:
+        cs.close()
+
+    cs2 = ConversationStore(str(dbpath))
+    try:
+        assert cs2.schema_version() == 1
+        assert cs2.get_session("s1")["title"] == "迁移后的标题"
+    finally:
+        cs2.close()

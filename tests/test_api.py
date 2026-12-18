@@ -522,3 +522,71 @@ def test_stream_real_rewrite_call(client, monkeypatch):
     assert len(msgs) == 4
     assert msgs[2]["rewritten_query"] == rewritten
     assert msgs[3]["content"] == "这是流式回答"
+
+
+def test_stream_disconnect_midway_stops_and_does_not_save(monkeypatch):
+    import asyncio
+
+    conv = ConversationStore(":memory:")
+    sid = conv.create_session()["id"]
+    monkeypatch.setattr(app_mod, "conversations", conv)
+
+    def fake_stream(prompt):
+        yield "第一段"
+        yield "第二段"
+        yield "第三段"
+
+    monkeypatch.setattr(app_mod, "chat_stream", fake_stream)
+
+    class FakeRequest:
+        def __init__(self, disconnect_at: int) -> None:
+            self.checks = 0
+            self.disconnect_at = disconnect_at
+
+        async def is_disconnected(self) -> bool:
+            self.checks += 1
+            return self.checks >= self.disconnect_at
+
+    async def collect(req_obj):
+        req = app_mod.AskRequest(question="Q", session_id=sid, doc_id="anubis")
+        return [chunk async for chunk in app_mod.stream_answer_events(req_obj, req, "Q", [], "prompt")]
+
+    events = asyncio.run(collect(FakeRequest(2)))
+    assert any("第一段" in e for e in events)
+    assert not any("第二段" in e for e in events)
+    assert not any("event: done" in e for e in events)
+    assert conv.list_messages(sid) == []
+    conv.close()
+
+
+def test_stream_disconnect_after_last_chunk_skips_save(monkeypatch):
+    import asyncio
+
+    conv = ConversationStore(":memory:")
+    sid = conv.create_session()["id"]
+    monkeypatch.setattr(app_mod, "conversations", conv)
+
+    def fake_stream(prompt):
+        yield "A"
+        yield "B"
+
+    monkeypatch.setattr(app_mod, "chat_stream", fake_stream)
+
+    class FakeRequest:
+        def __init__(self) -> None:
+            self.checks = 0
+
+        async def is_disconnected(self) -> bool:
+            self.checks += 1
+            # 3 次循环检查后生成结束，第 4 次（落库前）返回已断开
+            return self.checks >= 4
+
+    async def collect():
+        req = app_mod.AskRequest(question="Q", session_id=sid, doc_id="anubis")
+        return [chunk async for chunk in app_mod.stream_answer_events(FakeRequest(), req, "Q", [], "prompt")]
+
+    events = asyncio.run(collect())
+    assert any('"delta": "A"' in e for e in events) and any('"delta": "B"' in e for e in events)
+    assert not any("event: done" in e for e in events)
+    assert conv.list_messages(sid) == []
+    conv.close()

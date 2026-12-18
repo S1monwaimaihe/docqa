@@ -5,7 +5,8 @@ from huggingface_hub import try_to_load_from_cache
 from sentence_transformers import SentenceTransformer
 
 from constants import EMBED_MODEL
-from entries import group_entries
+from entries import ENTRY_SCHEMA_VERSION, group_entries
+from images import backfill_source_paths
 from ingest import ingest_pdf
 from store import DocumentStore
 
@@ -39,6 +40,9 @@ def rebuild_entries(store: DocumentStore) -> None:
         count = store.upsert_entries(doc, entries, vectors)
         pages = sum(len(e["pages"]) for e in entries)
         print(f"doc_id={doc['id']} 条目块={count}（覆盖页数={pages}，页块总数={len(chunks)}）")
+    store.set_index_meta("entry_schema_version", str(ENTRY_SCHEMA_VERSION))
+    synced = backfill_source_paths(store)
+    print(f"entry_schema_version={ENTRY_SCHEMA_VERSION}，回填 source_path={synced} 个文档")
 
 
 def main() -> None:
@@ -75,7 +79,16 @@ def main() -> None:
         raise SystemExit(f"找不到 PDF: {pdf_path}")
     data = pdf_path.read_bytes()
     model = load_model()
-    doc = ingest_pdf(data, pdf_path.name, args.doc_id, store, model, save_file=False, replace=True)
+    doc = ingest_pdf(
+        data,
+        pdf_path.name,
+        args.doc_id,
+        store,
+        model,
+        save_file=False,
+        replace=True,
+        source_path=str(pdf_path),
+    )
     print(
         f"已入库 doc_id={doc['id']} filename={doc['filename']} "
         f"pages={doc['pages']} chunks={doc['chunks']}"

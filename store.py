@@ -19,7 +19,7 @@ from qdrant_client.models import (
 
 from config import settings
 from constants import EMBED_DIM, EMBED_MODEL, INDEX_SCHEMA_VERSION
-from entries import entry_payload, entry_point_id
+from entries import ENTRY_SCHEMA_VERSION, entry_payload, entry_point_id
 
 logger = logging.getLogger("docqa.store")
 DEFAULT_COLLECTION = "docqa_chunks"
@@ -83,6 +83,19 @@ class DocumentStore:
         self._db.row_factory = sqlite3.Row
         with self._lock:
             self._db.execute("PRAGMA busy_timeout=5000")
+            self._migrate_registry()
+        self.ensure_collection(verify_index=verify_index)
+
+    # ---------- 注册表 schema 迁移 ----------
+    def _migrate_registry(self) -> None:
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS schema_meta (component TEXT PRIMARY KEY, version INTEGER NOT NULL)"
+        )
+        row = self._db.execute(
+            "SELECT version FROM schema_meta WHERE component = 'document_store'"
+        ).fetchone()
+        version = int(row["version"]) if row else 0
+        if version < 1:
             self._db.execute(
                 """CREATE TABLE IF NOT EXISTS documents (
                     id TEXT PRIMARY KEY,
@@ -101,8 +114,36 @@ class DocumentStore:
                     PRIMARY KEY (collection, key)
                 )"""
             )
+            version = 1
+            self._db.execute(
+                "INSERT OR REPLACE INTO schema_meta(component, version) VALUES ('document_store', ?)",
+                (version,),
+            )
             self._db.commit()
-        self.ensure_collection(verify_index=verify_index)
+        if version < 2:
+            cols = {r["name"] for r in self._db.execute("PRAGMA table_info(documents)").fetchall()}
+            if "source_path" not in cols:
+                self._db.execute("ALTER TABLE documents ADD COLUMN source_path TEXT")
+            self._db.execute(
+                "INSERT OR REPLACE INTO schema_meta(component, version) VALUES ('document_store', 2)"
+            )
+            self._db.commit()
+
+    def get_index_meta(self, key: str) -> str | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT value FROM index_meta WHERE collection = ? AND key = ?",
+                (self.collection, key),
+            ).fetchone()
+        return row["value"] if row else None
+
+    def set_index_meta(self, key: str, value: str) -> None:
+        with self._lock:
+            self._db.execute(
+                "INSERT OR REPLACE INTO index_meta(collection, key, value) VALUES (?,?,?)",
+                (self.collection, key, value),
+            )
+            self._db.commit()
 
     # ---------- 集合 / 元数据 ----------
     def _collection_vector_size(self) -> int | None:
@@ -220,7 +261,17 @@ class DocumentStore:
             "pages": row["pages"],
             "chunks": row["chunks"],
             "created_at": row["created_at"],
+            "source_path": row["source_path"] if "source_path" in row.keys() else None,
         }
+
+    def set_source_path(self, doc_id: str, source_path: str | None) -> bool:
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE documents SET source_path = ? WHERE id = ?",
+                (source_path, doc_id),
+            )
+            self._db.commit()
+        return cur.rowcount > 0
 
     def list_documents(self) -> list[dict]:
         with self._lock:
@@ -331,6 +382,8 @@ class DocumentStore:
                 except Exception:
                     logger.exception("回滚旧条目块失败 doc_id=%s", doc_id)
                 raise
+            if points:
+                self.set_index_meta("entry_schema_version", str(ENTRY_SCHEMA_VERSION))
         return len(points)
 
     def _restore_points(self, doc_id: str, old_points: list[PointStruct]) -> None:
@@ -380,8 +433,17 @@ class DocumentStore:
                 raise
             try:
                 self._db.execute(
-                    "INSERT OR REPLACE INTO documents(id, filename, sha256, pages, chunks, created_at) VALUES (?,?,?,?,?,?)",
-                    (doc_id, doc["filename"], sha, doc["pages"], doc["chunks"], doc["created_at"]),
+                    "INSERT OR REPLACE INTO documents(id, filename, sha256, pages, chunks, created_at, source_path) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (
+                        doc_id,
+                        doc["filename"],
+                        sha,
+                        doc["pages"],
+                        doc["chunks"],
+                        doc["created_at"],
+                        doc.get("source_path"),
+                    ),
                 )
                 self._db.commit()
             except Exception:

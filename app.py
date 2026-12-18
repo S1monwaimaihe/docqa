@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import threading
@@ -6,13 +7,15 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, Response, UploadFile
+import anyio
+from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from conversation import ConversationStore
-from images import get_image_file, page_images, remove_document_images
+from entries import entry_schema_current
+from images import backfill_source_paths, get_image_file, page_images, remove_document_images
 from ingest import UPLOAD_DIR, doc_id_from_bytes, ingest_pdf
 from llm import LLMError, chat, chat_stream
 from log import setup_logging
@@ -35,6 +38,12 @@ async def lifespan(app: FastAPI):
     global retriever, conversations
     retriever = Retriever()
     conversations = ConversationStore()
+    store = getattr(retriever, "store", None)
+    if store is not None:
+        synced = backfill_source_paths(store)
+        if synced:
+            logger.info("已回填源 PDF 路径 %d 个文档", synced)
+        entry_schema_current(store)
     try:
         yield
     finally:
@@ -441,45 +450,90 @@ def ask(req: AskRequest) -> AskResponse:
     )
 
 
+_STREAM_END = object()
+
+
+def _next_chunk(stream):
+    try:
+        return next(stream)
+    except StopIteration:
+        return _STREAM_END
+
+
+async def stream_answer_events(
+    request: Request,
+    req: AskRequest,
+    rewritten: str,
+    sources: list[Source],
+    prompt: str,
+):
+    """SSE 生成器：逐块检查客户端是否断开；断开/取消后不落库。"""
+
+    async def disconnected() -> bool:
+        try:
+            return await request.is_disconnected()
+        except Exception:
+            return False
+
+    if req.session_id:
+        meta = {"session_id": req.session_id, "question": req.question, "rewritten_query": rewritten}
+        yield f"event: query\ndata: {json.dumps(meta, ensure_ascii=False)}\n\n"
+    yield f"event: sources\ndata: {json.dumps([s.model_dump() for s in sources], ensure_ascii=False)}\n\n"
+    parts: list[str] = []
+    stream = chat_stream(prompt)
+    try:
+        while True:
+            if await disconnected():
+                logger.info("客户端已断开，停止生成 session_id=%s", req.session_id)
+                return
+            delta = await anyio.to_thread.run_sync(_next_chunk, stream)
+            if delta is _STREAM_END:
+                break
+            parts.append(delta)
+            yield f"data: {json.dumps({'delta': delta}, ensure_ascii=False)}\n\n"
+    except LLMError as exc:
+        yield f"event: error\ndata: {json.dumps({'detail': str(exc)}, ensure_ascii=False)}\n\n"
+        return
+    except asyncio.CancelledError:
+        logger.info("流式生成被取消 session_id=%s", req.session_id)
+        raise
+    except Exception:
+        logger.exception("流式生成发生未预期异常 session_id=%s", req.session_id)
+        yield f"event: error\ndata: {json.dumps({'detail': '生成回答时发生内部错误'}, ensure_ascii=False)}\n\n"
+        return
+    finally:
+        close = getattr(stream, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                logger.debug("关闭流式生成器失败", exc_info=True)
+    if await disconnected():
+        logger.info("客户端已断开，未保存会话 session_id=%s", req.session_id)
+        return
+    if req.session_id and conversations is not None:
+        try:
+            conversations.add_turn(
+                req.session_id,
+                req.question,
+                "".join(parts),
+                rewritten_query=rewritten,
+                doc_id=req.doc_id,
+                sources=[s.model_dump() for s in sources],
+            )
+        except Exception:
+            logger.exception("保存会话消息失败 session_id=%s", req.session_id)
+    yield "event: done\ndata: [DONE]\n\n"
+
+
 @app.post("/ask/stream")
-def ask_stream(req: AskRequest) -> StreamingResponse:
+async def ask_stream(req: AskRequest, request: Request) -> StreamingResponse:
     rewritten, hits = _prepare_ask(req)
     prompt = build_prompt(rewritten, hits)
-
-    def event_generator():
-        sources = [Source(**_source_dict(h)) for h in hits]
-        if req.session_id:
-            meta = {"session_id": req.session_id, "question": req.question, "rewritten_query": rewritten}
-            yield f"event: query\ndata: {json.dumps(meta, ensure_ascii=False)}\n\n"
-        yield f"event: sources\ndata: {json.dumps([s.model_dump() for s in sources], ensure_ascii=False)}\n\n"
-        parts: list[str] = []
-        try:
-            for delta in chat_stream(prompt):
-                parts.append(delta)
-                yield f"data: {json.dumps({'delta': delta}, ensure_ascii=False)}\n\n"
-        except LLMError as exc:
-            yield f"event: error\ndata: {json.dumps({'detail': str(exc)}, ensure_ascii=False)}\n\n"
-            return
-        except Exception:
-            logger.exception("流式生成发生未预期异常 session_id=%s", req.session_id)
-            yield f"event: error\ndata: {json.dumps({'detail': '生成回答时发生内部错误'}, ensure_ascii=False)}\n\n"
-            return
-        if req.session_id and conversations is not None:
-            try:
-                conversations.add_turn(
-                    req.session_id,
-                    req.question,
-                    "".join(parts),
-                    rewritten_query=rewritten,
-                    doc_id=req.doc_id,
-                    sources=[s.model_dump() for s in sources],
-                )
-            except Exception:
-                logger.exception("保存会话消息失败 session_id=%s", req.session_id)
-        yield "event: done\ndata: [DONE]\n\n"
+    sources = [Source(**_source_dict(h)) for h in hits]
 
     return StreamingResponse(
-        event_generator(),
+        stream_answer_events(request, req, rewritten, sources, prompt),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

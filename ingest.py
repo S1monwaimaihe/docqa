@@ -52,6 +52,17 @@ def parse_pdf(data: bytes) -> list[dict]:
     return chunks
 
 
+def record_source_path(path: Path | str) -> str:
+    """记录源 PDF 路径：项目内路径存 POSIX 相对路径（兼容 Windows 主机与 Linux 容器），项目外保留绝对路径。"""
+    p = Path(path)
+    try:
+        if p.is_absolute():
+            return p.resolve().relative_to(Path.cwd().resolve()).as_posix()
+        return p.as_posix()
+    except ValueError:
+        return str(p)
+
+
 def ingest_pdf(
     data: bytes,
     filename: str,
@@ -60,6 +71,7 @@ def ingest_pdf(
     model,
     save_file: bool = True,
     replace: bool = False,
+    source_path: str | None = None,
 ) -> dict:
     sha = hashlib.sha256(data).hexdigest()
     existing_sha = store.find_by_sha(sha)
@@ -77,6 +89,13 @@ def ingest_pdf(
         normalize_embeddings=True,
         show_progress_bar=False,
     )
+    upload_path = UPLOAD_DIR / f"{doc_id}.pdf"
+    if save_file:
+        recorded_source = record_source_path(upload_path)
+    elif source_path:
+        recorded_source = record_source_path(source_path)
+    else:
+        recorded_source = None
     doc = {
         "id": doc_id,
         "filename": filename,
@@ -84,11 +103,12 @@ def ingest_pdf(
         "pages": len({c["page"] for c in chunks}),
         "chunks": len(chunks),
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "source_path": recorded_source,
     }
     saved = store.upsert_document(doc, chunks, vectors)
     if save_file:
-        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-        (UPLOAD_DIR / f"{doc_id}.pdf").write_bytes(data)
+        upload_path.parent.mkdir(parents=True, exist_ok=True)
+        upload_path.write_bytes(data)
     try:
         entries = group_entries(chunks)
         if entries:

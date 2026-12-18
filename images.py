@@ -2,6 +2,7 @@ import json
 import logging
 import shutil
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -22,8 +23,7 @@ TRIM_TOL = 10
 _lock = threading.RLock()
 
 
-def resolve_source_pdf(doc: dict) -> Path | None:
-    """定位文档原始 PDF：上传文档在 data/uploads/{doc_id}.pdf，内置/文库文档在 data/{filename}。"""
+def _legacy_source_pdf(doc: dict) -> Path | None:
     doc_id = str(doc.get("id") or "")
     candidates: list[Path] = []
     if doc_id:
@@ -38,6 +38,37 @@ def resolve_source_pdf(doc: dict) -> Path | None:
         except OSError:
             continue
     return None
+
+
+def resolve_source_pdf(doc: dict) -> Path | None:
+    """定位文档原始 PDF：优先 documents.source_path，其次兼容旧约定路径。"""
+    recorded = doc.get("source_path")
+    if recorded:
+        try:
+            path = Path(str(recorded))
+            if path.is_file():
+                return path
+        except OSError:
+            pass
+    return _legacy_source_pdf(doc)
+
+
+def backfill_source_paths(store) -> int:
+    """为旧文档回填 documents.source_path（仅当目标 PDF 实际存在）。"""
+    updated = 0
+    for doc in store.list_documents():
+        current = doc.get("source_path")
+        if current and Path(str(current)).is_file():
+            normalized = Path(str(current)).as_posix() if not Path(str(current)).is_absolute() else str(current)
+            if normalized != current:
+                store.set_source_path(doc["id"], normalized)
+                updated += 1
+            continue
+        pdf = _legacy_source_pdf(doc)
+        if pdf is not None:
+            store.set_source_path(doc["id"], pdf.as_posix())
+            updated += 1
+    return updated
 
 
 def _fingerprint(path: Path) -> dict | None:
@@ -228,3 +259,67 @@ def get_image_file(doc: dict, page: int, index: int, thumb: bool = False) -> Pat
 
 def remove_document_images(doc_id: str) -> None:
     shutil.rmtree(IMAGE_CACHE_DIR / doc_id, ignore_errors=True)
+
+
+def prune_image_cache(
+    max_mb: float | None = None,
+    max_age_days: float | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """按页目录（doc/page）LRU 清理 data/images 缓存：可同时按容量上限与最大未访问天数淘汰。"""
+    root = IMAGE_CACHE_DIR
+    if not root.is_dir():
+        return {"removed_pages": 0, "freed_bytes": 0, "kept_pages": 0, "remaining_bytes": 0, "dry_run": dry_run}
+    page_dirs: list[dict] = []
+    for doc_dir in root.iterdir():
+        if not doc_dir.is_dir():
+            continue
+        for page_dir in doc_dir.iterdir():
+            if not page_dir.is_dir():
+                continue
+            files = [f for f in page_dir.rglob("*") if f.is_file()]
+            if not files:
+                continue
+            size = sum(f.stat().st_size for f in files)
+            latest = max(f.stat().st_mtime for f in files)
+            page_dirs.append({"path": page_dir, "size": size, "latest": latest})
+    page_dirs.sort(key=lambda x: x["latest"])  # 最久未访问优先淘汰
+    total = sum(x["size"] for x in page_dirs)
+    removed_pages = 0
+    freed_bytes = 0
+    kept: list[dict] = []
+
+    def remove(entry: dict) -> None:
+        nonlocal removed_pages, freed_bytes, total
+        if not dry_run:
+            shutil.rmtree(entry["path"], ignore_errors=True)
+        removed_pages += 1
+        freed_bytes += entry["size"]
+        total -= entry["size"]
+
+    now = time.time()
+    for entry in page_dirs:
+        if max_age_days is not None and entry["latest"] < now - max_age_days * 86400:
+            remove(entry)
+        else:
+            kept.append(entry)
+    if max_mb is not None:
+        limit = max(0.0, max_mb) * 1024 * 1024
+        remaining: list[dict] = []
+        for entry in kept:  # 已经按 latest 升序
+            if total > limit:
+                remove(entry)
+            else:
+                remaining.append(entry)
+        kept = remaining
+    if not dry_run:
+        for doc_dir in root.iterdir():
+            if doc_dir.is_dir() and not any(doc_dir.iterdir()):
+                doc_dir.rmdir()
+    return {
+        "removed_pages": removed_pages,
+        "freed_bytes": freed_bytes,
+        "kept_pages": len(kept),
+        "remaining_bytes": max(0, total),
+        "dry_run": dry_run,
+    }

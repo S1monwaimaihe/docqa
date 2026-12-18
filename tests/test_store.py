@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import sqlite3
 
 import numpy as np
 import pytest
@@ -197,6 +198,11 @@ def test_store_entries_excluded_by_default_and_deleted():
     assert entry["entry_code"] == "CT-007"
     assert entry["page_texts"]["14"].startswith("CT-007")
 
+    from entries import ENTRY_SCHEMA_VERSION, entry_schema_current
+
+    assert store.get_index_meta("entry_schema_version") == str(ENTRY_SCHEMA_VERSION)
+    assert entry_schema_current(store) is True
+
     store.delete_entries("d1")
     assert len(store.scroll_chunks(include_entries=True)) == 2
     # 删除文档也会清掉其条目块
@@ -208,4 +214,55 @@ def test_store_entries_excluded_by_default_and_deleted():
 def test_store_close_is_safe_to_call_twice():
     store = make_store()
     store.close()
+    store.close()
+
+
+def test_registry_migrates_legacy_db_and_adds_source_path(tmp_path):
+    reg = tmp_path / "legacy.sqlite"
+    db = sqlite3.connect(reg)
+    db.execute(
+        "CREATE TABLE documents (id TEXT PRIMARY KEY, filename TEXT NOT NULL, sha256 TEXT NOT NULL UNIQUE, "
+        "pages INTEGER NOT NULL, chunks INTEGER NOT NULL, created_at TEXT NOT NULL)"
+    )
+    db.execute("INSERT INTO documents VALUES ('old', 'old.pdf', 'sha-old', 3, 3, 't0')")
+    db.commit()
+    db.close()
+
+    store = DocumentStore(url=str(tmp_path / "qdrant"), collection="mig_chunks", registry_path=str(reg))
+    try:
+        old = store.get_document("old")
+        assert old is not None and old["filename"] == "old.pdf" and old["source_path"] is None
+        version = store._db.execute(
+            "SELECT version FROM schema_meta WHERE component = 'document_store'"
+        ).fetchone()[0]
+        assert version == 2
+        assert store._db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+        assert store.set_source_path("old", "data/uploads/old.pdf") is True
+        assert store.get_document("old")["source_path"] == "data/uploads/old.pdf"
+    finally:
+        store.close()
+
+
+def test_ingest_records_custom_source_path(tmp_path):
+    store = make_store()
+    data = make_pdf("CT-001 custom source path")
+    pdf = tmp_path / "custom.pdf"
+    pdf.write_bytes(data)
+    doc = ingest_pdf(
+        data, "custom.pdf", "custom-doc", store, FakeEmbedModel(), save_file=False, source_path=str(pdf)
+    )
+    saved = store.get_document(doc["id"])
+    assert saved is not None and saved["source_path"] == str(pdf)
+    store.close()
+
+
+def test_entry_schema_version_detects_mismatch(caplog):
+    from entries import ENTRY_SCHEMA_VERSION, entry_schema_current
+
+    store = make_store()
+    store.set_index_meta("entry_schema_version", str(ENTRY_SCHEMA_VERSION))
+    assert entry_schema_current(store) is True
+    store.set_index_meta("entry_schema_version", "0")
+    assert entry_schema_current(store) is False
+    assert "rebuild-entries" in caplog.text
     store.close()

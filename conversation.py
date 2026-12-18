@@ -47,11 +47,25 @@ class ConversationStore:
             p = Path(raw)
             p.parent.mkdir(parents=True, exist_ok=True)
             self._db = sqlite3.connect(str(p), timeout=10, check_same_thread=False)
-            self._db.execute("PRAGMA journal_mode=WAL")
+            try:
+                self._db.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.Error:
+                pass
         self._db.row_factory = sqlite3.Row
         self._lock = threading.RLock()
         with self._lock:
             self._db.execute("PRAGMA busy_timeout=5000")
+            self._migrate()
+
+    def _migrate(self) -> None:
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS schema_meta (component TEXT PRIMARY KEY, version INTEGER NOT NULL)"
+        )
+        row = self._db.execute(
+            "SELECT version FROM schema_meta WHERE component = 'conversation_store'"
+        ).fetchone()
+        version = int(row["version"]) if row else 0
+        if version < 1:
             self._db.execute(
                 """CREATE TABLE IF NOT EXISTS sessions (
                     id TEXT PRIMARY KEY,
@@ -79,7 +93,17 @@ class ConversationStore:
             self._db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)"
             )
+            self._db.execute(
+                "INSERT OR REPLACE INTO schema_meta(component, version) VALUES ('conversation_store', 1)"
+            )
             self._db.commit()
+
+    def schema_version(self) -> int:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT version FROM schema_meta WHERE component = 'conversation_store'"
+            ).fetchone()
+        return int(row["version"]) if row else 0
 
     def create_session(self, title: str = "") -> dict:
         sid = uuid.uuid4().hex[:12]

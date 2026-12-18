@@ -1,3 +1,6 @@
+import os
+import time
+
 from PIL import Image, ImageDraw
 
 import images
@@ -117,3 +120,80 @@ def test_page_images_invalid_pdf_returns_empty(tmp_path, monkeypatch):
 def test_remove_document_images_missing_is_noop(tmp_path, monkeypatch):
     monkeypatch.setattr(images, "IMAGE_CACHE_DIR", tmp_path / "images")
     images.remove_document_images("not-exist")
+
+
+def test_resolve_source_pdf_prefers_source_path_and_falls_back(tmp_path, monkeypatch):
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    (uploads / "d1.pdf").write_bytes(b"%PDF-fake")
+    (tmp_path / "custom.pdf").write_bytes(b"%PDF-fake")
+    monkeypatch.setattr(images, "UPLOAD_DIR", uploads)
+
+    doc = {"id": "d1", "filename": "x.pdf", "source_path": str(tmp_path / "custom.pdf")}
+    assert images.resolve_source_pdf(doc) == tmp_path / "custom.pdf"
+    # source_path 失效时回退旧约定路径
+    doc_bad = {"id": "d1", "filename": "x.pdf", "source_path": str(tmp_path / "missing.pdf")}
+    assert images.resolve_source_pdf(doc_bad) == uploads / "d1.pdf"
+
+
+def test_backfill_source_paths(tmp_path, monkeypatch):
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    (uploads / "d1.pdf").write_bytes(b"%PDF-fake")
+    monkeypatch.setattr(images, "UPLOAD_DIR", uploads)
+
+    class FakeStore:
+        def __init__(self):
+            self.docs = [
+                {"id": "d1", "filename": "a.pdf", "source_path": None},
+                {"id": "d2", "filename": "missing.pdf", "source_path": None},
+            ]
+
+        def list_documents(self):
+            return self.docs
+
+        def set_source_path(self, doc_id, path):
+            for d in self.docs:
+                if d["id"] == doc_id:
+                    d["source_path"] = path
+                    return True
+            return False
+
+    store = FakeStore()
+    assert images.backfill_source_paths(store) == 1
+    assert store.docs[0]["source_path"] == (uploads / "d1.pdf").as_posix()
+    assert store.docs[1]["source_path"] is None
+    assert images.backfill_source_paths(store) == 0
+
+
+def test_prune_image_cache_lru_dry_run_and_age(tmp_path, monkeypatch):
+    root = tmp_path / "images"
+    monkeypatch.setattr(images, "IMAGE_CACHE_DIR", root)
+    now = time.time()
+    for rel, size, age_s in (("d1/1", 100, 300), ("d1/2", 200, 200), ("d2/1", 300, 100)):
+        page = root / rel
+        page.mkdir(parents=True)
+        f = page / "0.jpg"
+        f.write_bytes(b"x" * size)
+        mtime = now - age_s
+        os.utime(f, (mtime, mtime))
+
+    dry = images.prune_image_cache(max_mb=350 / 1024 / 1024, dry_run=True)
+    assert dry["removed_pages"] == 2 and dry["freed_bytes"] == 300 and dry["kept_pages"] == 1
+    assert (root / "d1" / "1").exists() and (root / "d1" / "2").exists()
+
+    res = images.prune_image_cache(max_mb=350 / 1024 / 1024)
+    assert res["removed_pages"] == 2 and res["kept_pages"] == 1 and res["remaining_bytes"] == 300
+    assert not (root / "d1").exists() and (root / "d2" / "1" / "0.jpg").exists()
+
+    old = root / "d3" / "9"
+    old.mkdir(parents=True)
+    f = old / "0.jpg"
+    f.write_bytes(b"y" * 50)
+    old_time = time.time() - 10 * 86400
+    os.utime(f, (old_time, old_time))
+    r_dry = images.prune_image_cache(max_age_days=1, dry_run=True)
+    assert r_dry["removed_pages"] == 1 and old.exists()
+    r_age = images.prune_image_cache(max_age_days=1)
+    assert r_age["removed_pages"] == 1 and not (root / "d3").exists()
+    assert images.prune_image_cache(max_mb=1, max_age_days=1)["kept_pages"] == 1

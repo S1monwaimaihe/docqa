@@ -1,5 +1,25 @@
+import logging
 import re
 import uuid
+
+logger = logging.getLogger("docqa.entries")
+
+# 条目切块文本/规则变更时递增；与 index_meta.entry_schema_version 对比
+ENTRY_SCHEMA_VERSION = 1
+
+
+def entry_schema_current(store) -> bool:
+    stored = store.get_index_meta("entry_schema_version")
+    if stored == str(ENTRY_SCHEMA_VERSION):
+        return True
+    if stored is None and hasattr(store, "list_documents") and not store.list_documents():
+        return True
+    logger.warning(
+        "条目父块版本不一致（索引=%r / 当前=%r），请运行 `uv run python build_index.py --rebuild-entries` 重建条目父块",
+        stored,
+        ENTRY_SCHEMA_VERSION,
+    )
+    return False
 
 
 def entry_point_id(doc_id: str, code: str) -> str:

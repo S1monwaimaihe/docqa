@@ -606,3 +606,20 @@ curl http://localhost:8000/health
 
 - `ruff`、`mypy`（13 files）通过；单测/集成 **95 passed**（未设 `QDRANT_TEST_URL` 时 94 passed/1 skipped）、覆盖率约 **89.6%**；E2E 4 passed
 - Docker 重建后校验 `/health` chunks=698、裁剪图尺寸与真实 `/ask` 引用
+
+---
+
+## 20. 稳健性细节加固（2026-12-18）
+
+| 项 | 实现 |
+|---|---|
+| 服务端停止生成 | `/ask/stream` 改为 async 生成器 + `anyio.to_thread.run_sync(_next_chunk, stream)`；每块生成前与 `add_turn` 落库前 `await request.is_disconnected()`；断开/`CancelledError` 时 finally 关闭生成器并直接返回，不保存部分回答；SSE 事件格式不变。新增 `test_stream_disconnect_midway_stops_and_does_not_save`、`test_stream_disconnect_after_last_chunk_skips_save` |
+| Docker 健康检查 | `docker-compose.yml` healthcheck 由 `/health` 改为 `/ready`（Qdrant + SQLite）；重建后 `docker inspect` 确认健康检查命令包含 `/ready` |
+| 源 PDF 定位 | `documents` 表新增 `source_path`；`ingest_pdf` 支持 `source_path` 参数，上传写 `data/uploads/{id}.pdf`，`build_index.py` 写入 `--pdf` 路径并统一存 POSIX 路径（项目内相对路径兼容 Windows 主机 / Linux 容器）；`images.resolve_source_pdf` 优先 `source_path`、失效回退旧约定；`backfill_source_paths` 启动与 `--rebuild-entries` 自动回填；现网 anubis/mirage 已回填 |
+| 条目 schema 版本 | `entries.ENTRY_SCHEMA_VERSION=1`；`index_meta.entry_schema_version` 由 `upsert_entries`/`--rebuild-entries` 写入；`entry_schema_current(store)` 在应用启动校验，不一致记录 warning 并提示 `--rebuild-entries`；现网已写入 1 |
+| SQLite 迁移/并发 | 两个 store 使用 `schema_meta(component, version)`；`document_store` v1→v2 新增 `source_path` 列并保留旧数据；`conversation_store` v1 兼容旧库补 `updated_seq`；连接 `WAL` + `busy_timeout=5000ms`；旧库启动自动迁移，新增两组旧库迁移测试；单 worker 限制写入 README |
+| 图片缓存治理 | `images.prune_image_cache(max_mb, max_age_days, dry_run)` 按页目录（doc/page）最久未访问 LRU 淘汰，先年龄后容量，清理空 doc 目录；新增 `scripts/prune_images.py` CLI（`--dry-run`/`--cache-dir`），新增 LRU/年龄/dry-run 单测；README 补命令 |
+
+**验证**：
+- `ruff`、`mypy`（13 files）通过；单测/集成 **104 passed**（未设 `QDRANT_TEST_URL` 时 103 passed / 1 skipped），覆盖率 **90.25%**；E2E **4 passed**
+- 现网 registry 检查：`schema_meta` document_store=2、documents.source_path 为 POSIX 相对路径（`data/anubis...`、`data/uploads/8b81f6e523.pdf`）、`entry_schema_version=1`、`journal_mode=wal`、`busy_timeout=5000`
