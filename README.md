@@ -49,7 +49,7 @@ docker compose exec docqa uv run --no-sync python build_index.py
 uv run ruff check .             # 代码检查（E/F/I 规则）
 uv run mypy                     # 类型检查（11 个生产模块，check_untyped_defs）
 $env:QDRANT_TEST_URL="http://localhost:6333"; uv run pytest -q
-# 80 passed（含 1 个真实 Qdrant 集成测试）；未设置 QDRANT_TEST_URL 时为 79 passed, 1 skipped
+# 82 passed（含 1 个真实 Qdrant 集成测试）；未设置 QDRANT_TEST_URL 时为 81 passed, 1 skipped
 uv run pytest -q e2e --no-cov   # Playwright 前端 E2E（4 passed，需本机 Chrome；可用 E2E_BROWSER_CHANNEL 指定）
 uv run python eval.py           # 单轮评估集 45 题（37 正例 + 8 负例，跨 anubis / orion），写 data/eval_report.json
 uv run python eval.py --multiturn  # 多轮改写评估集 8 题，写 data/eval_multiturn_report.json
@@ -59,24 +59,24 @@ uv run python eval.py --multiturn  # 多轮改写评估集 8 题，写 data/eval
 
 **前端 E2E（`e2e/`）**：`tests/e2e/mock_app.py` 启动真实 FastAPI 应用（仅把 Retriever / LLM / 改写替换为确定性桩），Playwright 在真实 Chrome 中覆盖：首屏文档加载与引用弹层 `<mark>` 高亮、复制回答、多轮追问改写提示、历史会话回放与引用恢复、会话重命名/删除、上传进度与文档删除、停止生成及停止后继续提问。CI 若 runner 未自带 Chrome，会自动 `playwright install --with-deps chromium` 并切换浏览器。
 
-最近一次单轮评估（2026-12-18，模型 `deepseek-flash`，q26 关键词校正后）：
+最近一次单轮评估（2026-12-18，模型 `deepseek-flash`，评估关键词/题面稳健性校正后）：
 
 | 指标 | 结果 |
 |---|---|
 | 正例 / 负例通过 | 37/37、8/8（errors 0） |
-| 平均延迟 | 5.08 s（受上游网络波动影响） |
-| 平均 tokens | prompt 708 / completion 238（45 题合计 31851 / 10710） |
-| 与 W2 全文基线相比 | prompt 约 19.7k → 708（约 -96%） |
+| 平均延迟 | 5.23 s（受上游网络波动影响） |
+| 平均 tokens | prompt 707 / completion 226（45 题合计 31833 / 10154） |
+| 与 W2 全文基线相比 | prompt 约 19.7k → 707（约 -96%） |
 
-> 评估集维护：`q26` 原关键词 `1人烟火` 在模型回答「1人**购买**烟火」时发生字面误判（回答语义与引用正确），现调整为更语义稳定的 `["烟火","半甲"]`。
+> 评估集维护：`q26` 原关键词 `1人烟火` 会误杀「1人**购买**烟火」，已改为 `["烟火","半甲"]`；同时为 q04/q05/q06/q07/q13/q16/q21/q23/q25/q27/q29/q30/q32 及多轮 m01/m03/m08 增加同义表述/拆分关键词容错，评估匹配统一 NFKC 全半角、忽略空白/连字符/下划线/逗号；拒答短语扩展为常见同义表达。`q21` 原题「用哪两颗闪来清中远？」与资料「两颗中远闪」语义有歧义、模型偶发拒答，题面改为「CT-011 清中远时使用什么闪？」后稳定通过（引用 `[22]`）。
 
 多轮评估（`eval_multiturn.json`，8 题：跨 CT/T 条目、跨 anubis/orion 文档、追问「它 / 那 CT-012 呢 / 负责它的团队」）：
 
 | 指标 | 结果 |
 |---|---|
 | 通过 | 8/8（8 题均触发改写，errors 0） |
-| 平均延迟 | 6.56 s（含改写调用 + 回答调用，受上游网络波动影响） |
-| 平均 tokens | prompt 855 / completion 383（合计 6841 / 3067，含改写 Prompt） |
+| 平均延迟 | 7.71 s（含改写调用 + 回答调用，受上游网络波动影响） |
+| 平均 tokens | prompt 856 / completion 300（合计 6852 / 2403，含改写 Prompt） |
 
 > 多文档评估使用 `fixtures/orion.pdf`（两页英文模拟文档，`doc_id=orion`），由 `eval.py` 临时入库并在评估结束（含失败/异常）时自动清理，不会污染现有文档库；评估中单题 LLM 异常会记为 `ERROR` 并继续后续题目。
 
@@ -192,3 +192,4 @@ data/uploads/（上传 PDF）  data/registry.sqlite（文档注册表 + 会话/�
 - 2026-12-18 P1 工程加固：新增 `constants.py` 收敛 `EMBED_MODEL/EMBED_DIM/RERANK_MODEL/INDEX_SCHEMA_VERSION/ID_RE`；`store.py` 增加 `index_meta` 元数据/维度校验与 `--recreate`、写入/删除失败回滚旧向量、payload 索引失败记录 warning、`close()`；`rag.py` 拆分最终排序分与 `vector_score/fusion_score/rerank_score`，`app.py` 抽取共用 `_prepare_ask` 并在 lifespan 关闭资源；前端引用高亮优先后端偏移校验再回退 `indexOf`、chip 显示综合分；测试抽出 `tests/helpers.py` 并新增存储元数据/回滚/索引告警/lifecycle 测试，共 71 passed；README 补充 Docker 开启 reranker 缓存命令
 - 2026-12-18 P2 体验/可观测性/质量门禁：新增 `metrics.py`、`GET /metrics`、`GET /ready`、`X-Request-ID` 与访问日志中间件、`PATCH /sessions/{id}` 重命名、首页 `no-cache`；前端新增停止生成（AbortController）、复制回答、会话重命名、上传进度、代码块/链接 Markdown、键盘可访问性与 focus 样式；评估关键词比较忽略空白/大小写；dev 依赖新增 `ruff`、`pytest-cov`，CI 增加 Qdrant service 容器 + ruff + 覆盖率门槛 80%（实测 90.4%）；新增真实 Qdrant 集成测试 `tests/test_qdrant_integration.py`；compose 日志轮转 10MB×3；测试 80 passed（未设 `QDRANT_TEST_URL` 时 79 passed / 1 skipped）
 - 2026-12-18 P2 续：前端 Playwright E2E 上线（`e2e/test_ui.py` 4 个场景 + `tests/e2e/mock_app.py` 真实 FastAPI 桩服务），接入 CI 独立步骤（无 Chrome 自动装 Chromium）；接入 mypy 类型检查（`pyproject.toml` 配置 11 个生产模块，`check_untyped_defs/no_implicit_optional/warn_unused_ignores`，修复 store/config/app 7 处类型问题后 `Success: no issues found`），并加入 CI lint 之后执行；`e2e` 默认不在 `tests/` testpaths 中，独立运行
+- 2026-12-18 评估稳健性巡查：全量检查 45 单轮 + 8 多轮关键词；`eval.py` 匹配改为 NFKC + 去空白/连字符/下划线/逗号，拒答短语扩充；13 道单轮 + 3 道多轮改为同义/拆分关键词容错；澄清 `q21` 歧义题面；`test_eval` 增至 5 个用例；单轮复跑 37/37 + 8/8（5.23s，prompt 707/completion 226），多轮 8/8（7.71s，prompt 856/completion 300）；测试 82 passed

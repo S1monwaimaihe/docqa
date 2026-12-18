@@ -13,6 +13,23 @@ def test_keyword_matching_ignores_whitespace_and_case():
     assert not eval_mod.has_any_keyword("没有相关内容", ["两套", "2套"])
 
 
+def test_keyword_matching_normalizes_fullwidth_and_separators():
+    import eval as eval_mod
+
+    assert eval_mod.has_all_keywords("端口为 ９，０００", ["9000"])
+    assert eval_mod.has_all_keywords("部署在 EU WEST 2 区域", ["eu-west-2"])
+    assert eval_mod.has_all_keywords("有 2，套方案", ["2套"])
+    assert eval_mod.has_all_keywords("编号 ct001", ["CT-001"])
+
+
+def test_refusal_markers_cover_common_paraphrases():
+    import eval as eval_mod
+
+    for text in ("资料中没有提到", "资料未涉及该信息", "无法从资料中得知", "未记载相关内容"):
+        assert eval_mod.is_refusal(text), text
+    assert not eval_mod.is_refusal("端口是 9000 [a.pdf 第1页]")
+
+
 def test_run_single_continues_after_item_error_and_writes_report(tmp_path, monkeypatch):
     import eval as eval_mod
 

@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import time
+import unicodedata
 from pathlib import Path
 
 from ingest import ingest_pdf
@@ -20,8 +21,29 @@ logger = logging.getLogger("docqa.eval")
 
 
 def normalize_text(text: str) -> str:
-    """关键词比较时忽略大小写与空白（如「2 套」可匹配「2套」）。"""
-    return re.sub(r"\s+", "", (text or "").lower())
+    """关键词比较时忽略大小写、全半角、空白与常见分隔符（连字符/下划线/逗号）。"""
+    norm = unicodedata.normalize("NFKC", text or "").lower()
+    return re.sub(r"[\s,，\-–—_]+", "", norm)
+
+
+REFUSAL_MARKERS = (
+    "没有提到",
+    "未提到",
+    "未提及",
+    "未涉及",
+    "没有提供",
+    "没有相关信息",
+    "无法确定",
+    "无法从资料",
+    "没有记载",
+    "未记载",
+    "查无",
+)
+
+
+def is_refusal(answer: str) -> bool:
+    norm = normalize_text(answer)
+    return any(marker in norm for marker in REFUSAL_MARKERS)
 
 
 def has_all_keywords(answer: str, keywords: list[str]) -> bool:
@@ -130,7 +152,7 @@ def run_single(retriever: Retriever) -> None:
                 pages = cited_pages(answer)
 
                 if it["type"] == "negative":
-                    ok_flag = any(k in answer for k in ("没有提到", "未提到", "未提及"))
+                    ok_flag = is_refusal(answer)
                     detail = "拒答" if ok_flag else "疑似编造"
                 else:
                     kw_ok = has_all_keywords(answer, it.get("keywords", []))

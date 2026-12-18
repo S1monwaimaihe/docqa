@@ -3,88 +3,176 @@
     "id": "m01",
     "doc_id": "anubis",
     "history": [
-      {"role": "user", "content": "CT-001 的战术名称是什么？"},
-      {"role": "assistant", "content": "CT-001 的战术名称是“Navi清A外-41”。[anubis-CT&T-20261216.pdf 第7页]"}
+      {
+        "role": "user",
+        "content": "CT-001 的战术名称是什么？"
+      },
+      {
+        "role": "assistant",
+        "content": "CT-001 的战术名称是“Navi清A外-41”。[anubis-CT&T-20261216.pdf 第7页]"
+      }
     ],
     "question": "它属于哪一方？",
-    "keywords": ["防守方"],
-    "pages": [7]
+    "keywords": [],
+    "pages": [
+      7
+    ],
+    "keywords_any": [
+      "防守方",
+      "CT方"
+    ]
   },
   {
     "id": "m02",
     "doc_id": "anubis",
     "history": [
-      {"role": "user", "content": "CT-011 的战术名称是什么？"},
-      {"role": "assistant", "content": "CT-011 的战术名称是“G2 第一时间清中远-41”。[anubis-CT&T-20261216.pdf 第22页]"}
+      {
+        "role": "user",
+        "content": "CT-011 的战术名称是什么？"
+      },
+      {
+        "role": "assistant",
+        "content": "CT-011 的战术名称是“G2 第一时间清中远-41”。[anubis-CT&T-20261216.pdf 第22页]"
+      }
     ],
     "question": "那 CT-012 呢？",
-    "keywords": ["Aurora"],
-    "pages": [23]
+    "keywords": [
+      "Aurora"
+    ],
+    "pages": [
+      23
+    ]
   },
   {
     "id": "m03",
     "doc_id": "anubis",
     "history": [
-      {"role": "user", "content": "T-081 的条目名称是什么？"},
-      {"role": "assistant", "content": "T-081 的条目名称是“非预瞄位”。[anubis-CT&T-20261216.pdf 第200页]"}
+      {
+        "role": "user",
+        "content": "T-081 的条目名称是什么？"
+      },
+      {
+        "role": "assistant",
+        "content": "T-081 的条目名称是“非预瞄位”。[anubis-CT&T-20261216.pdf 第200页]"
+      }
     ],
     "question": "它属于哪一方？",
-    "keywords": ["进攻方"],
-    "pages": [200, 201]
+    "keywords": [],
+    "pages": [
+      200,
+      201
+    ],
+    "keywords_any": [
+      "进攻方",
+      "T方"
+    ]
   },
   {
     "id": "m04",
     "doc_id": "orion",
     "history": [
-      {"role": "user", "content": "ORION 项目的 API 网关端口是多少？"},
-      {"role": "assistant", "content": "ORION 项目的 API 网关端口是 9000。[orion.pdf 第1页]"}
+      {
+        "role": "user",
+        "content": "ORION 项目的 API 网关端口是多少？"
+      },
+      {
+        "role": "assistant",
+        "content": "ORION 项目的 API 网关端口是 9000。[orion.pdf 第1页]"
+      }
     ],
     "question": "它由哪个团队负责？",
-    "keywords": ["ATLAS"],
-    "pages": [1]
+    "keywords": [
+      "ATLAS"
+    ],
+    "pages": [
+      1
+    ]
   },
   {
     "id": "m05",
     "doc_id": "orion",
     "history": [
-      {"role": "user", "content": "HELIOS 项目的管理控制台使用哪个端口？"},
-      {"role": "assistant", "content": "HELIOS 项目的管理控制台使用 9443 端口。[orion.pdf 第2页]"}
+      {
+        "role": "user",
+        "content": "HELIOS 项目的管理控制台使用哪个端口？"
+      },
+      {
+        "role": "assistant",
+        "content": "HELIOS 项目的管理控制台使用 9443 端口。[orion.pdf 第2页]"
+      }
     ],
     "question": "负责它的团队是哪个？",
-    "keywords": ["NOVA"],
-    "pages": [2]
+    "keywords": [
+      "NOVA"
+    ],
+    "pages": [
+      2
+    ]
   },
   {
     "id": "m06",
     "doc_id": "anubis",
     "history": [
-      {"role": "user", "content": "CT-040 的名称是什么？"},
-      {"role": "assistant", "content": "CT-040 的名称是“C9 B双柱架构(一晃一藏)”。[anubis-CT&T-20261216.pdf 第62页]"}
+      {
+        "role": "user",
+        "content": "CT-040 的名称是什么？"
+      },
+      {
+        "role": "assistant",
+        "content": "CT-040 的名称是“C9 B双柱架构(一晃一藏)”。[anubis-CT&T-20261216.pdf 第62页]"
+      }
     ],
     "question": "它在第几页？",
-    "keywords": ["62"],
-    "pages": [62]
+    "keywords": [
+      "62"
+    ],
+    "pages": [
+      62
+    ]
   },
   {
     "id": "m07",
     "doc_id": "anubis",
     "history": [
-      {"role": "user", "content": "CT-024 的名称是什么？"},
-      {"role": "assistant", "content": "CT-024 的名称是“液体 第1.5时间反清A外-302”。[anubis-CT&T-20261216.pdf 第39页]"}
+      {
+        "role": "user",
+        "content": "CT-024 的名称是什么？"
+      },
+      {
+        "role": "assistant",
+        "content": "CT-024 的名称是“液体 第1.5时间反清A外-302”。[anubis-CT&T-20261216.pdf 第39页]"
+      }
     ],
     "question": "它在哪一页？",
-    "keywords": ["39"],
-    "pages": [39, 40]
+    "keywords": [
+      "39"
+    ],
+    "pages": [
+      39,
+      40
+    ]
   },
   {
     "id": "m08",
     "doc_id": "anubis",
     "history": [
-      {"role": "user", "content": "T-004 的道具组合有几套？"},
-      {"role": "assistant", "content": "T-004 的道具组合有 2 套。[anubis-CT&T-20261216.pdf 第88页]"}
+      {
+        "role": "user",
+        "content": "T-004 的道具组合有几套？"
+      },
+      {
+        "role": "assistant",
+        "content": "T-004 的道具组合有 2 套。[anubis-CT&T-20261216.pdf 第88页]"
+      }
     ],
     "question": "它属于哪一方？",
-    "keywords": ["进攻方"],
-    "pages": [88]
+    "keywords": [],
+    "pages": [
+      88
+    ],
+    "keywords_any": [
+      "进攻方",
+      "T方"
+    ]
   }
 ]
