@@ -56,6 +56,15 @@
   .image-caption { font-size: 11px; color: #6b7280; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .page-image-full { display: block; max-width: 100%; height: auto; margin: 0 auto 8px; border-radius: 8px; }
   .image-card:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
+  .image-card.failed { cursor: default; opacity: .75; }
+  .image-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px; }
+  .image-tool-btn { padding: 5px 10px; font-size: 12px; border-radius: 7px; }
+  .image-tool-btn:disabled { opacity: .45; cursor: not-allowed; }
+  .image-zoom-label { font-size: 12px; color: #6b7280; min-width: 42px; text-align: center; }
+  .image-download { font-size: 12px; margin-left: auto; text-decoration: none; color: #2563eb; padding: 5px 8px; border: 1px solid #bfdbfe; border-radius: 7px; }
+  .image-download:hover { background: #eff6ff; }
+  .image-stage { max-height: 62vh; overflow: auto; border: 1px solid #e5e7eb; border-radius: 10px; background: #f8fafc; padding: 6px; }
+  .image-stage .page-image-full { margin: 0 auto; transition: width .12s ease; }
   .answer-text pre { margin: 8px 0; padding: 10px 12px; background: #f6f8fa; border-radius: 8px; overflow-x: auto; font-size: 13px; line-height: 1.55; }
   .answer-text pre code { background: transparent; padding: 0; font-size: 13px; }
   .answer-text a { color: #2563eb; }
@@ -167,6 +176,7 @@ let currentSessionTitle = "";
 let streaming = false;
 let activeController = null;
 let stopRequested = false;
+let imageGallery = null;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -371,40 +381,118 @@ async function renderAnswerImages(state, sources) {
   state.imagesEl.innerHTML = "";
   if (!cards.length) return;
   const grid = el("div", "image-grid");
-  for (const { source, image } of cards) {
+  cards.forEach(({ source, image }, idx) => {
     const card = el("button", "image-card");
     card.type = "button";
     const label = (source.filename || "文档") + " 第" + source.page + "页 图片";
     card.setAttribute("aria-label", "查看" + label);
     const im = document.createElement("img");
-    im.src = image.url;
+    im.src = image.thumb_url || image.url;
     im.alt = label;
     im.loading = "lazy";
+    let triedFull = false;
+    im.addEventListener("error", () => {
+      if (!triedFull && image.thumb_url && image.url && im.getAttribute("src") !== image.url) {
+        triedFull = true;
+        im.src = image.url;
+        return;
+      }
+      card.classList.add("failed");
+      card.disabled = true;
+      card.innerHTML = "";
+      card.appendChild(el("span", "image-caption", "图片加载失败"));
+      card.setAttribute("aria-label", label + " 加载失败");
+    });
     card.appendChild(im);
     card.appendChild(el("span", "image-caption", (source.filename || "文档") + " · 第" + source.page + "页"));
-    card.addEventListener("click", () => openPageImage(source, image));
+    card.addEventListener("click", () => openImageGallery(cards, idx));
     grid.appendChild(card);
-  }
+  });
   state.imagesEl.appendChild(el("div", "images-title", "相关图片（来自引用页）"));
   state.imagesEl.appendChild(grid);
   scrollBottom();
 }
 
 function openPageImage(source, image) {
-  modalTitle.textContent = (source.filename || "文档") + " · 第" + source.page + "页 · 图片";
+  openImageGallery([{ source, image }], 0);
+}
+
+function openImageGallery(cards, startIndex) {
+  if (!cards || !cards.length) return;
+  imageGallery = {
+    cards,
+    index: Math.max(0, Math.min(startIndex || 0, cards.length - 1)),
+    zoom: 1,
+  };
+  modal.classList.remove("hidden");
+  renderImageGallery();
+}
+
+function renderImageGallery() {
+  if (!imageGallery) return;
+  const { cards, index, zoom } = imageGallery;
+  const { source, image } = cards[index];
+  const label = (source.filename || "文档") + " · 第" + source.page + "页";
+  modalTitle.textContent = label + " · 图片" + (cards.length > 1 ? " " + (index + 1) + "/" + cards.length : "");
   modalBody.innerHTML = "";
+
+  const toolbar = el("div", "image-toolbar");
+  const addBtn = (text, aria, handler, disabled) => {
+    const b = el("button", "ghost-btn image-tool-btn", text);
+    b.type = "button";
+    b.setAttribute("aria-label", aria);
+    b.disabled = Boolean(disabled);
+    b.addEventListener("click", handler);
+    toolbar.appendChild(b);
+  };
+  addBtn("‹ 上一张", "上一张图片", () => {
+    imageGallery.index = (imageGallery.index - 1 + cards.length) % cards.length;
+    imageGallery.zoom = 1;
+    renderImageGallery();
+  }, cards.length <= 1);
+  addBtn("下一张 ›", "下一张图片", () => {
+    imageGallery.index = (imageGallery.index + 1) % cards.length;
+    imageGallery.zoom = 1;
+    renderImageGallery();
+  }, cards.length <= 1);
+  addBtn("－", "缩小图片", () => {
+    imageGallery.zoom = Math.max(0.5, +(imageGallery.zoom - 0.25).toFixed(2));
+    renderImageGallery();
+  }, zoom <= 0.5);
+  toolbar.appendChild(el("span", "image-zoom-label", Math.round(zoom * 100) + "%"));
+  addBtn("＋", "放大图片", () => {
+    imageGallery.zoom = Math.min(3, +(imageGallery.zoom + 0.25).toFixed(2));
+    renderImageGallery();
+  }, zoom >= 3);
+  addBtn("重置", "重置缩放", () => {
+    imageGallery.zoom = 1;
+    renderImageGallery();
+  }, zoom === 1);
+  const dl = el("a", "image-download", "下载原图");
+  dl.href = image.url;
+  dl.setAttribute("download", "page-" + source.page + "-image-" + (index + 1) + ".jpg");
+  toolbar.appendChild(dl);
+  modalBody.appendChild(toolbar);
+
+  const stage = el("div", "image-stage");
   const im = document.createElement("img");
   im.className = "page-image-full";
   im.src = image.url;
-  im.alt = (source.filename || "文档") + " 第" + source.page + "页 图片";
-  modalBody.appendChild(im);
+  im.alt = label + " 图片";
+  if (zoom !== 1) im.style.width = Math.round(zoom * 100) + "%";
+  im.addEventListener("error", () => {
+    stage.innerHTML = "";
+    stage.appendChild(el("div", "error", "图片加载失败，可能源 PDF 已移除"));
+  });
+  stage.appendChild(im);
+  modalBody.appendChild(stage);
   if (image.width && image.height) {
-    modalBody.appendChild(el("div", "modal-loading", image.width + " × " + image.height));
+    modalBody.appendChild(el("div", "modal-loading", image.width + " × " + image.height + " · 支持缩放 / 上一张 / 下一张 / 下载"));
   }
-  modal.classList.remove("hidden");
 }
 
 async function openCitation(s) {
+  imageGallery = null;
   modalTitle.textContent = (s.filename || "文档") + " · 第" + s.page + "页";
   modalBody.innerHTML = "";
   modalBody.appendChild(el("div", "modal-loading", "加载原文…"));
@@ -452,10 +540,35 @@ async function openCitation(s) {
 
 function closeModal() {
   modal.classList.add("hidden");
+  imageGallery = null;
 }
 modalClose.addEventListener("click", closeModal);
 modal.addEventListener("click", (e) => { if (e.target === modal) closeModal(); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { closeModal(); return; }
+  if (!imageGallery || modal.classList.contains("hidden")) return;
+  const len = imageGallery.cards.length;
+  if (e.key === "ArrowLeft" && len > 1) {
+    e.preventDefault();
+    imageGallery.index = (imageGallery.index - 1 + len) % len;
+    imageGallery.zoom = 1;
+    renderImageGallery();
+  } else if (e.key === "ArrowRight" && len > 1) {
+    e.preventDefault();
+    imageGallery.index = (imageGallery.index + 1) % len;
+    imageGallery.zoom = 1;
+    renderImageGallery();
+  } else if (e.key === "+" || e.key === "=") {
+    imageGallery.zoom = Math.min(3, +(imageGallery.zoom + 0.25).toFixed(2));
+    renderImageGallery();
+  } else if (e.key === "-") {
+    imageGallery.zoom = Math.max(0.5, +(imageGallery.zoom - 0.25).toFixed(2));
+    renderImageGallery();
+  } else if (e.key === "0") {
+    imageGallery.zoom = 1;
+    renderImageGallery();
+  }
+});
 
 async function loadDocuments() {
   try {

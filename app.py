@@ -305,6 +305,7 @@ def list_page_images(doc_id: str, page: int) -> dict:
                 "width": e["width"],
                 "height": e["height"],
                 "url": f"/documents/{doc_id}/pages/{page}/images/{e['index']}",
+                "thumb_url": f"/documents/{doc_id}/pages/{page}/images/{e['index']}?variant=thumb",
             }
             for e in entries
         ],
@@ -312,15 +313,22 @@ def list_page_images(doc_id: str, page: int) -> dict:
 
 
 @app.get("/documents/{doc_id}/pages/{page}/images/{index}")
-def get_page_image(doc_id: str, page: int, index: int) -> FileResponse:
+def get_page_image(doc_id: str, page: int, index: int, variant: str = "full") -> FileResponse:
+    if variant not in ("full", "thumb"):
+        raise HTTPException(status_code=400, detail="variant 仅支持 full 或 thumb")
     rt = _require_retriever()
     doc = rt.store.get_document(doc_id)
     if doc is None:
         raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
-    path = get_image_file(doc, page, index)
+    is_thumb = variant == "thumb"
+    path = get_image_file(doc, page, index, thumb=is_thumb)
     if path is None:
         raise HTTPException(status_code=404, detail="图片不存在")
-    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=3600"})
+    return FileResponse(
+        path,
+        media_type="image/webp" if is_thumb else "image/jpeg",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
 
 
 @app.get("/documents/{doc_id}/pages/{page}", response_model=PageOut)

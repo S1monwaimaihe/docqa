@@ -42,13 +42,27 @@ def test_chat_citation_highlight_turn_rewrite_replay_and_copy(page):
     page.keyboard.press("Escape")
     expect(page.locator("#modal")).to_be_hidden()
 
-    # 引用页内嵌图片：显示缩略图，点击可放大查看
-    expect(page.locator(".answer-images img")).to_be_visible()
-    expect(page.locator(".answer-images .image-caption")).to_contain_text("第1页")
+    # 引用页内嵌图片：缩略图使用 WebP，多图支持上一张/下一张、缩放与下载
+    expect(page.locator(".answer-images img")).to_have_count(2)
+    expect(page.locator(".answer-images img").first).to_be_visible()
+    assert "variant=thumb" in (page.locator(".answer-images img").first.get_attribute("src") or "")
+    expect(page.locator(".answer-images .image-caption")).to_have_count(2)
+    expect(page.locator(".answer-images .image-caption").first).to_contain_text("第1页")
     page.locator(".image-card").first.click()
     expect(page.locator("#modal")).to_be_visible()
-    expect(page.locator("#modal-title")).to_contain_text("图片")
+    expect(page.locator("#modal-title")).to_contain_text("图片 1/2")
     expect(page.locator(".page-image-full")).to_be_visible()
+    assert "variant=thumb" not in (page.locator(".page-image-full").get_attribute("src") or "")
+    page.get_by_role("button", name="下一张图片").click()
+    expect(page.locator("#modal-title")).to_contain_text("图片 2/2")
+    page.get_by_role("button", name="上一张图片").click()
+    expect(page.locator("#modal-title")).to_contain_text("图片 1/2")
+    page.get_by_role("button", name="放大图片").click()
+    expect(page.locator(".image-zoom-label")).to_have_text("125%")
+    page.get_by_role("button", name="重置缩放").click()
+    expect(page.locator(".image-zoom-label")).to_have_text("100%")
+    expect(page.locator(".image-download")).to_have_attribute("download", "page-1-image-1.jpg")
+    expect(page.locator(".image-download")).to_have_attribute("href", "/documents/anubis/pages/1/images/0")
     page.keyboard.press("Escape")
     expect(page.locator("#modal")).to_be_hidden()
 
@@ -74,7 +88,7 @@ def test_chat_citation_highlight_turn_rewrite_replay_and_copy(page):
     expect(page.locator(".msg.assistant .chip")).to_have_count(2)
     expect(page.locator(".msg.user .rewrite-note").nth(1)).to_be_visible()
     expect(page.locator(".msg.assistant .link-btn")).to_have_count(2)
-    expect(page.locator(".msg.assistant .image-card")).to_have_count(2)
+    expect(page.locator(".msg.assistant .image-card")).to_have_count(4)
 
 
 def test_rename_and_delete_session(page):

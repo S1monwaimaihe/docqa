@@ -509,3 +509,24 @@ curl http://localhost:8000/health
 - `QDRANT_TEST_URL=http://127.0.0.1:6333 uv run pytest -q --cov=. --cov-fail-under=80` → **87 passed**，覆盖率 **90.28%**
 - `uv run pytest -q e2e --no-cov` → **4 passed**（含图片缩略图与放大校验）
 - Docker 重建后 `GET /documents/anubis/pages/7/images` 返回 1 张 1584×891 JPEG，前端图片接口可用；`mirage` 源 PDF 缺失时返回空列表（需重新上传原 PDF 后才能提取其图片；文本索引与问答不受影响）
+
+---
+
+## 17. 图片体验补全与评估图片断言（2026-12-18）
+
+| 项 | 实现 |
+|---|---|
+| 查看体验 | 图片弹层升级为图库：多图页“上一张/下一张”（显示 `图片 1/2`）、50%–300% 缩放（按钮与键盘 `+/-/0`）、重置、下载原图（`download="page-X-image-N.jpg"`）、键盘 `←/→/Esc`；缩略图 WebP 加载失败自动回退全图，仍失败显示“图片加载失败”禁用占位 |
+| 缩略图 | 后端生成 360px 宽 WebP（质量 75），实测 5–6KB，较全图 100–123KB 约小 20 倍；接口清单增加 `thumb_url`，`GET .../images/{index}?variant=thumb` 返回 `image/webp`，非法 variant 返回 400 |
+| 去边框 | `images.py` 保守裁剪四周纯色/近纯色边框（单边最多 12%，整图纯色或裁剪过度则保持原图）；真实截图无纯色边框时保持 1584×891 不变，带白边测试图 320×180 → 约 286×144（JPEG 渗色 1~3px） |
+| 缓存 | `CACHE_VERSION=2`，旧缓存自动重建；manifest 记录源文件 size+mtime_ns；README 增加缓存布局、实测大小（25 个引用页共 3.62MB / 86 文件）与可随时删除重建的清理命令 |
+| 评估断言 | `eval.py` 新增 `check_cited_images()`：对答案引用页，若源 PDF 该页存在 ≥64px 内嵌图，则断言图片接口返回非空、全图与缩略图文件有效；失败使该题 FAIL 并记 `图片✗`；单轮/多轮报告新增 `images_checked`、`image_issues` 字段 |
+| 测试 | `tests/test_images.py` 增至 6 例（新增去边框、多图、缩略图 WebP 校验）；`test_api` 增加缩略图/非法 variant 校验；`test_eval` 增加引用页图片断言测试；E2E 升级为双图种子 PDF，覆盖缩略图 WebP、图库上一张/下一张、缩放/重置、下载链接及历史回放 4 张图 |
+
+**验证**：
+
+- `ruff check .`、`mypy`（12 files）通过；`pytest --cov`：**90 passed**，覆盖率 **90.38%**；E2E **4 passed**
+- 真实模型评估（含图片断言）：
+  - 单轮：**37/37 + 8/8**，errors 0，`images_checked=25`、`image_issues=0`；4.59s，prompt 707 / completion 210（合计 31833 / 9457）
+  - 多轮：**8/8**，errors 0，`images_checked=7`、`image_issues=0`；5.72s，prompt 848 / completion 275（合计 6785 / 2198）
+- 实测 `anubis` 第 7 页全图 116,980B / 缩略图 5,608B，`mirage` 第 183 页 123,560B / 6,304B；`data/images` 25 个引用页共 3.62MB（可随时删除重建）

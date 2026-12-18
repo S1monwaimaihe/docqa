@@ -12,7 +12,7 @@ SEED_TEXT = "CT-001 手枪局 | Navi清A外-41\n原始笔记\n原站战术图 1 
 
 _UPLOAD_DIR = Path("data/uploads")
 _UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-(_UPLOAD_DIR / "anubis.pdf").write_bytes(make_pdf_with_image("CT-001 seed", size=(320, 180)))
+(_UPLOAD_DIR / "anubis.pdf").write_bytes(make_pdf_with_image("CT-001 seed", size=(320, 180), two_images=True))
 
 
 class FakeRetriever:

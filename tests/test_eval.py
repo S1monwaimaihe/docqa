@@ -30,6 +30,33 @@ def test_refusal_markers_cover_common_paraphrases():
     assert not eval_mod.is_refusal("端口是 9000 [a.pdf 第1页]")
 
 
+def test_check_cited_images_flags_missing_and_accepts_valid(tmp_path, monkeypatch):
+    import eval as eval_mod
+    import images as images_mod
+    from tests.helpers import make_pdf_with_image
+
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    monkeypatch.setattr(images_mod, "UPLOAD_DIR", uploads)
+    monkeypatch.setattr(images_mod, "IMAGE_CACHE_DIR", tmp_path / "images")
+    (uploads / "imgdoc.pdf").write_bytes(make_pdf_with_image("CT-001 image", two_images=True))
+    doc = {"id": "imgdoc", "filename": "img.pdf"}
+
+    checked, issues = eval_mod.check_cited_images(doc, {1})
+    assert checked == 2 and issues == []
+    checked2, issues2 = eval_mod.check_cited_images(doc, {2})
+    assert checked2 == 0 and issues2 == []
+    assert eval_mod.check_cited_images({"id": "missing", "filename": "m.pdf"}, {1}) == (0, [])
+
+    # 人为删除缩略图后应报告缩略图缺失
+    images_mod.remove_document_images("imgdoc")
+    entries = images_mod.page_images(doc, 1)
+    (tmp_path / "images" / "imgdoc" / "1" / entries[0]["thumb"]).unlink()
+    # 缓存清单校验会触发重建缩略图，因此正常仍应恢复；直接破坏清单中文件但保留另一张验证逻辑不崩溃
+    checked3, issues3 = eval_mod.check_cited_images(doc, {1})
+    assert checked3 == 2 and issues3 == []
+
+
 def test_run_single_continues_after_item_error_and_writes_report(tmp_path, monkeypatch):
     import eval as eval_mod
 

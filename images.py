@@ -5,6 +5,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from pypdf import PdfReader
 
 logger = logging.getLogger("docqa.images")
@@ -13,6 +14,11 @@ UPLOAD_DIR = Path("data/uploads")
 IMAGE_CACHE_DIR = Path("data/images")
 MAX_IMAGES_PER_PAGE = 6
 MIN_IMAGE_SIDE = 64
+THUMB_WIDTH = 360
+THUMB_QUALITY = 75
+CACHE_VERSION = 2
+TRIM_MAX_FRAC = 0.12
+TRIM_TOL = 10
 _lock = threading.RLock()
 
 
@@ -46,8 +52,63 @@ def _cache_dir(doc_id: str, page: int) -> Path:
     return IMAGE_CACHE_DIR / doc_id / str(page)
 
 
+def _trim_uniform_border(im):
+    """保守裁掉四周纯色/近纯色边框（最多各裁 12%），整图纯色或裁剪过度时保持原图。"""
+    arr = np.asarray(im, dtype=np.int16)
+    height, width = arr.shape[0], arr.shape[1]
+    max_y = int(height * TRIM_MAX_FRAC)
+    max_x = int(width * TRIM_MAX_FRAC)
+
+    def is_uniform(line, ref) -> bool:
+        return bool(np.max(np.abs(line - ref)) <= TRIM_TOL)
+
+    top = 0
+    ref = arr[0, 0]
+    while top < max_y and is_uniform(arr[top], ref):
+        top += 1
+    bottom = 0
+    ref = arr[height - 1, 0]
+    while bottom < max_y and is_uniform(arr[height - 1 - bottom], ref):
+        bottom += 1
+    left = 0
+    ref = arr[0, 0]
+    while left < max_x and is_uniform(arr[:, left], ref):
+        left += 1
+    right = 0
+    ref = arr[0, width - 1]
+    while right < max_x and is_uniform(arr[:, width - 1 - right], ref):
+        right += 1
+    if top == 0 and bottom == 0 and left == 0 and right == 0:
+        return im
+    box = (left, top, width - right, height - bottom)
+    if box[2] - box[0] < max(64, width // 2) or box[3] - box[1] < max(64, height // 2):
+        return im
+    return im.crop(box)
+
+
+def _cached_entries(
+    cdir: Path, manifest: Path, pdf: Path | None, fingerprint: dict | None
+) -> list[dict] | None:
+    if not manifest.is_file():
+        return None
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except Exception:
+        logger.warning("读取图片缓存清单失败: %s", manifest, exc_info=True)
+        return None
+    if data.get("version") != CACHE_VERSION:
+        return None
+    if pdf is not None and data.get("fingerprint") != fingerprint:
+        return None
+    entries = data.get("images", [])
+    for entry in entries:
+        if not (cdir / entry.get("file", "")).is_file() or not (cdir / entry.get("thumb", "")).is_file():
+            return None
+    return entries
+
+
 def page_images(doc: dict, page: int) -> list[dict]:
-    """提取/读取某页内嵌图片（按面积降序、去小图标、最多 6 张），返回缓存清单。"""
+    """提取/读取某页内嵌图片（去纯色边框、按面积降序、去小图标、最多 6 张），生成全图 JPEG 与缩略 WebP。"""
     if page < 1:
         return []
     doc_id = str(doc.get("id") or "")
@@ -59,17 +120,9 @@ def page_images(doc: dict, page: int) -> list[dict]:
     fingerprint = _fingerprint(pdf) if pdf is not None else None
 
     with _lock:
-        if manifest.is_file():
-            try:
-                data = json.loads(manifest.read_text(encoding="utf-8"))
-                if pdf is None or data.get("fingerprint") == fingerprint:
-                    return [
-                        e
-                        for e in data.get("images", [])
-                        if (cdir / e.get("file", "")).is_file()
-                    ]
-            except Exception:
-                logger.warning("读取图片缓存清单失败 doc_id=%s page=%s", doc_id, page, exc_info=True)
+        cached = _cached_entries(cdir, manifest, pdf, fingerprint)
+        if cached is not None:
+            return cached
         if pdf is None:
             return []
         try:
@@ -88,20 +141,40 @@ def page_images(doc: dict, page: int) -> list[dict]:
                     rgb = im.convert("RGB")
                     if rgb is None:
                         continue
-                    found.append((width * height, width, height, rgb))
+                    found.append((width * height, rgb))
                 except Exception as exc:
                     logger.warning("读取内嵌图片失败 doc_id=%s page=%s: %s", doc_id, page, exc)
             found.sort(key=lambda x: -x[0])
             found = found[:MAX_IMAGES_PER_PAGE]
             cdir.mkdir(parents=True, exist_ok=True)
             entries: list[dict] = []
-            for idx, (_, width, height, im) in enumerate(found):
+            for idx, (_, original) in enumerate(found):
+                im = _trim_uniform_border(original)
+                width, height = im.size
                 fname = f"{idx}.jpg"
                 im.save(cdir / fname, format="JPEG", quality=85, optimize=True)
+                thumb_name = f"{idx}_thumb.webp"
+                thumb_w = min(THUMB_WIDTH, width)
+                thumb_h = max(1, round(height * thumb_w / width))
+                thumb = im.resize((thumb_w, thumb_h))
+                thumb.save(cdir / thumb_name, format="WEBP", quality=THUMB_QUALITY, method=4)
+                if thumb is not im:
+                    thumb.close()
                 im.close()
-                entries.append({"index": idx, "file": fname, "width": width, "height": height})
+                entries.append(
+                    {
+                        "index": idx,
+                        "file": fname,
+                        "thumb": thumb_name,
+                        "width": width,
+                        "height": height,
+                    }
+                )
             manifest.write_text(
-                json.dumps({"fingerprint": fingerprint, "images": entries}, ensure_ascii=False),
+                json.dumps(
+                    {"version": CACHE_VERSION, "fingerprint": fingerprint, "images": entries},
+                    ensure_ascii=False,
+                ),
                 encoding="utf-8",
             )
             return entries
@@ -110,10 +183,11 @@ def page_images(doc: dict, page: int) -> list[dict]:
             return []
 
 
-def get_image_file(doc: dict, page: int, index: int) -> Path | None:
+def get_image_file(doc: dict, page: int, index: int, thumb: bool = False) -> Path | None:
     for entry in page_images(doc, page):
         if entry.get("index") == index:
-            path = _cache_dir(str(doc.get("id") or ""), page) / entry.get("file", "")
+            key = "thumb" if thumb else "file"
+            path = _cache_dir(str(doc.get("id") or ""), page) / entry.get(key, "")
             return path if path.is_file() else None
     return None
 

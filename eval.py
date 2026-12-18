@@ -6,6 +6,9 @@ import time
 import unicodedata
 from pathlib import Path
 
+from pypdf import PdfReader
+
+import images as images_mod
 from ingest import ingest_pdf
 from llm import chat
 from log import setup_logging
@@ -133,6 +136,55 @@ def cited_pages(answer: str) -> set[int]:
     return pages
 
 
+def _page_has_embedded_image(page) -> bool:
+    try:
+        xobjects = page.get("/Resources", {}).get("/XObject", {})
+        for ref in xobjects.values():
+            obj = ref.get_object()
+            if obj.get("/Subtype") == "/Image":
+                if (
+                    int(obj.get("/Width", 0)) >= images_mod.MIN_IMAGE_SIDE
+                    and int(obj.get("/Height", 0)) >= images_mod.MIN_IMAGE_SIDE
+                ):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def check_cited_images(doc: dict, cited: set[int]) -> tuple[int, list[str]]:
+    """校验“引用页有内嵌图则必须返回图片与缩略图”。"""
+    if not cited:
+        return 0, []
+    pdf = images_mod.resolve_source_pdf(doc)
+    if pdf is None:
+        return 0, []
+    try:
+        reader = PdfReader(str(pdf))
+    except Exception as exc:
+        return 0, [f"源 PDF 读取失败: {exc}"]
+    checked = 0
+    issues: list[str] = []
+    for page_no in sorted(cited):
+        if page_no < 1 or page_no > len(reader.pages):
+            continue
+        if not _page_has_embedded_image(reader.pages[page_no - 1]):
+            continue
+        entries = images_mod.page_images(doc, page_no)
+        if not entries:
+            issues.append(f"第{page_no}页有内嵌图但未返回图片")
+            continue
+        checked += len(entries)
+        for entry in entries:
+            path = images_mod.get_image_file(doc, page_no, entry["index"])
+            if path is None or path.stat().st_size < 100:
+                issues.append(f"第{page_no}页图片{entry['index']}缺失或损坏")
+            thumb = images_mod.get_image_file(doc, page_no, entry["index"], thumb=True)
+            if thumb is None or thumb.stat().st_size < 100:
+                issues.append(f"第{page_no}页缩略图{entry['index']}缺失")
+    return checked, issues
+
+
 def run_single(retriever: Retriever) -> None:
     items = json.loads(EVAL_SET.read_text(encoding="utf-8"))
     counter = TokenCounter()
@@ -150,6 +202,9 @@ def run_single(retriever: Retriever) -> None:
                 answer = chat(build_prompt(it["question"], hits))
                 elapsed = time.perf_counter() - t0
                 pages = cited_pages(answer)
+                store = getattr(retriever, "store", None)
+                doc_meta = (store.get_document(doc_id) if store is not None else None) or {"id": doc_id, "filename": ""}
+                img_checked, img_issues = check_cited_images(doc_meta, pages)
 
                 if it["type"] == "negative":
                     ok_flag = is_refusal(answer)
@@ -162,6 +217,10 @@ def run_single(retriever: Retriever) -> None:
                     cite_ok = bool(pages & set(it.get("pages", [])))
                     ok_flag = kw_ok and cite_ok
                     detail = f"关键{'✓' if kw_ok else '✗'} 引用{'✓' if cite_ok else '✗'}"
+                if img_issues:
+                    ok_flag = False
+                    detail = f"{detail} 图片✗"
+                    logger.warning("评估项 %s 图片校验失败: %s", it["id"], img_issues)
 
                 results.append(
                     {
@@ -172,6 +231,8 @@ def run_single(retriever: Retriever) -> None:
                         "passed": ok_flag,
                         "detail": detail,
                         "cited_pages": sorted(pages),
+                        "images_checked": img_checked,
+                        "image_issues": img_issues,
                         "latency_s": round(elapsed, 2),
                         "answer": answer,
                     }
@@ -193,6 +254,8 @@ def run_single(retriever: Retriever) -> None:
                         "passed": False,
                         "detail": detail,
                         "cited_pages": [],
+                        "images_checked": 0,
+                        "image_issues": [],
                         "latency_s": elapsed,
                         "answer": "",
                         "error": _short_err(exc),
@@ -208,6 +271,8 @@ def run_single(retriever: Retriever) -> None:
             "positive_passed": f"{sum(r['passed'] for r in pos)}/{len(pos)}",
             "negative_passed": f"{sum(r['passed'] for r in neg)}/{len(neg)}",
             "errors": sum(1 for r in results if "error" in r),
+            "images_checked": sum(r.get("images_checked", 0) for r in results),
+            "image_issues": sum(len(r.get("image_issues", [])) for r in results),
             "avg_latency_s": round(sum(r["latency_s"] for r in results) / n, 2) if n else 0,
             "avg_prompt_tokens": round(counter.prompt_tokens / n) if n else 0,
             "avg_completion_tokens": round(counter.completion_tokens / n) if n else 0,
@@ -250,6 +315,13 @@ def run_multiturn(retriever: Retriever) -> None:
                 cite_ok = bool(pages & set(it.get("pages", [])))
                 ok_flag = kw_ok and cite_ok
                 detail = f"关键{'✓' if kw_ok else '✗'} 引用{'✓' if cite_ok else '✗'}"
+                store = getattr(retriever, "store", None)
+                doc_meta = (store.get_document(doc_id) if store is not None else None) or {"id": doc_id, "filename": ""}
+                img_checked, img_issues = check_cited_images(doc_meta, pages)
+                if img_issues:
+                    ok_flag = False
+                    detail = f"{detail} 图片✗"
+                    logger.warning("多轮评估项 %s 图片校验失败: %s", it["id"], img_issues)
                 results.append(
                     {
                         "id": it["id"],
@@ -260,6 +332,8 @@ def run_multiturn(retriever: Retriever) -> None:
                         "passed": ok_flag,
                         "detail": detail,
                         "cited_pages": sorted(pages),
+                        "images_checked": img_checked,
+                        "image_issues": img_issues,
                         "latency_s": round(elapsed, 2),
                         "answer": answer,
                     }
@@ -283,6 +357,8 @@ def run_multiturn(retriever: Retriever) -> None:
                         "passed": False,
                         "detail": detail,
                         "cited_pages": [],
+                        "images_checked": 0,
+                        "image_issues": [],
                         "latency_s": elapsed,
                         "answer": "",
                         "error": _short_err(exc),
@@ -296,6 +372,8 @@ def run_multiturn(retriever: Retriever) -> None:
             "passed": f"{sum(r['passed'] for r in results)}/{n}",
             "rewrite_changed": sum(r["rewritten_changed"] for r in results),
             "errors": sum(1 for r in results if "error" in r),
+            "images_checked": sum(r.get("images_checked", 0) for r in results),
+            "image_issues": sum(len(r.get("image_issues", [])) for r in results),
             "avg_latency_s": round(sum(r["latency_s"] for r in results) / n, 2) if n else 0,
             # 含每轮改写调用 + 回答调用的总 token
             "avg_prompt_tokens": round(counter.prompt_tokens / n) if n else 0,

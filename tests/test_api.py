@@ -190,14 +190,21 @@ def test_page_images_endpoints(doc_client, tmp_path):
     meta = payload["images"][0]
     assert meta["width"] == 320 and meta["height"] == 180
     assert meta["url"] == "/documents/imgdoc/pages/1/images/0"
+    assert meta["thumb_url"] == "/documents/imgdoc/pages/1/images/0?variant=thumb"
 
     img = doc_client.get(meta["url"])
     assert img.status_code == 200
     assert img.headers["content-type"] == "image/jpeg"
     assert img.content[:2] == b"\xff\xd8"
     assert "max-age=3600" in img.headers.get("cache-control", "")
+    thumb = doc_client.get(meta["thumb_url"])
+    assert thumb.status_code == 200
+    assert thumb.headers["content-type"] == "image/webp"
+    assert thumb.content[:4] == b"RIFF" and b"WEBP" in thumb.content[:16]
+    assert len(thumb.content) < len(img.content)
 
     assert doc_client.get("/documents/imgdoc/pages/1/images/9").status_code == 404
+    assert doc_client.get("/documents/imgdoc/pages/1/images/0?variant=bad").status_code == 400
     assert doc_client.get("/documents/imgdoc/pages/2/images").json()["images"] == []
     assert doc_client.get("/documents/no-such/pages/1/images").status_code == 404
 
