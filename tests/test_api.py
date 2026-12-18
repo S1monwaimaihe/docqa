@@ -3,6 +3,7 @@ from fastapi.testclient import TestClient
 
 import app as app_mod
 import images
+import ingest
 import rewrite
 from conversation import ConversationStore
 from ingest import ingest_pdf
@@ -43,7 +44,13 @@ def client(monkeypatch):
 
 
 @pytest.fixture()
-def doc_client(monkeypatch):
+def doc_client(monkeypatch, tmp_path):
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    monkeypatch.setattr(app_mod, "UPLOAD_DIR", uploads)
+    monkeypatch.setattr(ingest, "UPLOAD_DIR", uploads)
+    monkeypatch.setattr(images, "UPLOAD_DIR", uploads)
+    monkeypatch.setattr(images, "IMAGE_CACHE_DIR", tmp_path / "images")
     store = DocumentStore(url=":memory:", collection="api_test_chunks", registry_path=":memory:")
     retriever = Retriever.__new__(Retriever)
     retriever.store = store
@@ -167,11 +174,8 @@ def test_ask_stream_error_event(client, monkeypatch):
     assert "event: done" not in body
 
 
-def test_page_images_endpoints(doc_client, tmp_path, monkeypatch):
+def test_page_images_endpoints(doc_client, tmp_path):
     uploads = tmp_path / "uploads"
-    uploads.mkdir()
-    monkeypatch.setattr(images, "UPLOAD_DIR", uploads)
-    monkeypatch.setattr(images, "IMAGE_CACHE_DIR", tmp_path / "images")
     data = make_pdf_with_image("CT-001 sample", size=(320, 180))
     store = app_mod.retriever.store
     ingest_pdf(data, "img.pdf", "imgdoc", store, FakeEmbedModel(), save_file=False)
