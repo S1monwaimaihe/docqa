@@ -1,4 +1,5 @@
 import json
+import logging
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -8,23 +9,28 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from conversation import ConversationStore
 from ingest import UPLOAD_DIR, doc_id_from_bytes, ingest_pdf
 from llm import LLMError, chat, chat_stream
 from log import setup_logging
 from rag import Retriever, build_prompt
+from rewrite import HISTORY_LIMIT, rewrite_question
 from store import DuplicateDocumentError
 
 setup_logging()
+logger = logging.getLogger("docqa.app")
 
 retriever: Retriever | None = None
+conversations: ConversationStore | None = None
 upload_lock = threading.Lock()
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global retriever
+    global retriever, conversations
     retriever = Retriever()
+    conversations = ConversationStore()
     yield
 
 
@@ -42,6 +48,7 @@ def index() -> FileResponse:
 class AskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=500)
     doc_id: str | None = Field(default=None, max_length=64)
+    session_id: str | None = Field(default=None, max_length=40)
 
 
 class Source(BaseModel):
@@ -49,11 +56,16 @@ class Source(BaseModel):
     score: float
     doc_id: str = ""
     filename: str = ""
+    excerpt: str = ""
+    excerpt_start: int = 0
+    excerpt_end: int = 0
 
 
 class AskResponse(BaseModel):
     answer: str
     sources: list[Source]
+    session_id: str | None = None
+    rewritten_query: str | None = None
 
 
 class DocumentOut(BaseModel):
@@ -68,12 +80,48 @@ class DocumentList(BaseModel):
     documents: list[DocumentOut]
 
 
+class PageOut(BaseModel):
+    doc_id: str
+    filename: str
+    page: int
+    text: str
+
+
+class SessionOut(BaseModel):
+    id: str
+    title: str
+    created_at: str
+    updated_at: str
+
+
+class SessionList(BaseModel):
+    sessions: list[SessionOut]
+
+
+class MessageOut(BaseModel):
+    id: int
+    role: str
+    content: str
+    rewritten_query: str | None = None
+    doc_id: str | None = None
+    sources: list[Source] = Field(default_factory=list)
+    created_at: str
+
+
+class SessionMessages(BaseModel):
+    session: SessionOut
+    messages: list[MessageOut]
+
+
 def _source_dict(h: dict) -> dict:
     return {
         "page": h["page"],
         "score": h["score"],
         "doc_id": h.get("doc_id", ""),
         "filename": h.get("filename", ""),
+        "excerpt": h.get("excerpt", ""),
+        "excerpt_start": int(h.get("excerpt_start", 0)),
+        "excerpt_end": int(h.get("excerpt_end", 0)),
     }
 
 
@@ -81,6 +129,21 @@ def _check_doc_exists(doc_id: str | None) -> None:
     if doc_id and retriever is not None and getattr(retriever, "store", None) is not None:
         if retriever.store.get_document(doc_id) is None:
             raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
+
+
+def _require_conversations() -> ConversationStore:
+    if conversations is None:
+        raise HTTPException(status_code=503, detail="服务尚未就绪")
+    return conversations
+
+
+def _session_history(session_id: str | None) -> list[dict]:
+    if not session_id:
+        return []
+    conv = _require_conversations()
+    if conv.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"会话不存在: {session_id}")
+    return conv.recent_history(session_id, max_messages=HISTORY_LIMIT)
 
 
 @app.get("/health")
@@ -138,32 +201,125 @@ def delete_document(doc_id: str) -> Response:
     return Response(status_code=204)
 
 
+@app.get("/documents/{doc_id}/pages/{page}", response_model=PageOut)
+def get_document_page(doc_id: str, page: int) -> PageOut:
+    if retriever is None:
+        raise HTTPException(status_code=503, detail="服务尚未就绪")
+    if retriever.store.get_document(doc_id) is None:
+        raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
+    data = retriever.store.get_page(doc_id, page)
+    if data is None:
+        raise HTTPException(status_code=404, detail=f"页不存在: {doc_id} 第{page}页")
+    return PageOut(**data)
+
+
+@app.get("/sessions", response_model=SessionList)
+def list_sessions() -> SessionList:
+    conv = _require_conversations()
+    return SessionList(sessions=[SessionOut(**s) for s in conv.list_sessions()])
+
+
+@app.post("/sessions", status_code=201, response_model=SessionOut)
+def create_session() -> SessionOut:
+    conv = _require_conversations()
+    return SessionOut(**conv.create_session())
+
+
+@app.get("/sessions/{session_id}/messages", response_model=SessionMessages)
+def get_session_messages(session_id: str) -> SessionMessages:
+    conv = _require_conversations()
+    session = conv.get_session(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail=f"会话不存在: {session_id}")
+    messages = [
+        MessageOut(
+            id=m["id"],
+            role=m["role"],
+            content=m["content"],
+            rewritten_query=m["rewritten_query"],
+            doc_id=m["doc_id"],
+            sources=[Source(**s) for s in m["sources"]],
+            created_at=m["created_at"],
+        )
+        for m in conv.list_messages(session_id)
+    ]
+    return SessionMessages(session=SessionOut(**session), messages=messages)
+
+
+@app.delete("/sessions/{session_id}", status_code=204)
+def delete_session(session_id: str) -> Response:
+    conv = _require_conversations()
+    if not conv.delete_session(session_id):
+        raise HTTPException(status_code=404, detail=f"会话不存在: {session_id}")
+    return Response(status_code=204)
+
+
 @app.post("/ask", response_model=AskResponse)
 def ask(req: AskRequest) -> AskResponse:
     _check_doc_exists(req.doc_id)
-    hits = retriever.search(req.question, doc_id=req.doc_id)
+    history = _session_history(req.session_id)
+    rewritten = rewrite_question(req.question, history) if history else req.question
+    hits = retriever.search(rewritten, doc_id=req.doc_id)
     try:
-        answer = chat(build_prompt(req.question, hits))
+        answer = chat(build_prompt(rewritten, hits))
     except LLMError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    return AskResponse(answer=answer, sources=[Source(**_source_dict(h)) for h in hits])
+    sources = [Source(**_source_dict(h)) for h in hits]
+    if req.session_id:
+        # 先校验会话仍存在（add_turn 内部也会检查，这里转成 404）
+        try:
+            conversations.add_turn(
+                req.session_id,
+                req.question,
+                answer,
+                rewritten_query=rewritten,
+                doc_id=req.doc_id,
+                sources=[s.model_dump() for s in sources],
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"会话不存在: {req.session_id}") from exc
+    return AskResponse(
+        answer=answer,
+        sources=sources,
+        session_id=req.session_id,
+        rewritten_query=rewritten if req.session_id else None,
+    )
 
 
 @app.post("/ask/stream")
 def ask_stream(req: AskRequest) -> StreamingResponse:
     _check_doc_exists(req.doc_id)
-    hits = retriever.search(req.question, doc_id=req.doc_id)
-    prompt = build_prompt(req.question, hits)
+    history = _session_history(req.session_id)
+    rewritten = rewrite_question(req.question, history) if history else req.question
+    hits = retriever.search(rewritten, doc_id=req.doc_id)
+    prompt = build_prompt(rewritten, hits)
 
     def event_generator():
-        sources = [_source_dict(h) for h in hits]
-        yield f"event: sources\ndata: {json.dumps(sources, ensure_ascii=False)}\n\n"
+        sources = [Source(**_source_dict(h)) for h in hits]
+        if req.session_id:
+            meta = {"session_id": req.session_id, "question": req.question, "rewritten_query": rewritten}
+            yield f"event: query\ndata: {json.dumps(meta, ensure_ascii=False)}\n\n"
+        yield f"event: sources\ndata: {json.dumps([s.model_dump() for s in sources], ensure_ascii=False)}\n\n"
+        parts: list[str] = []
         try:
             for delta in chat_stream(prompt):
+                parts.append(delta)
                 yield f"data: {json.dumps({'delta': delta}, ensure_ascii=False)}\n\n"
         except LLMError as exc:
             yield f"event: error\ndata: {json.dumps({'detail': str(exc)}, ensure_ascii=False)}\n\n"
             return
+        if req.session_id and conversations is not None:
+            try:
+                conversations.add_turn(
+                    req.session_id,
+                    req.question,
+                    "".join(parts),
+                    rewritten_query=rewritten,
+                    doc_id=req.doc_id,
+                    sources=[s.model_dump() for s in sources],
+                )
+            except Exception:
+                logger.exception("保存会话消息失败 session_id=%s", req.session_id)
         yield "event: done\ndata: [DONE]\n\n"
 
     return StreamingResponse(

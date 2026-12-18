@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from rag import Retriever, build_prompt, tokenize
+from rag import Retriever, build_prompt, select_excerpt, tokenize
 
 
 class FakeModel:
@@ -152,6 +152,50 @@ def test_search_hybrid_uses_bm25_keyword_hit():
     got = r.search("独特关键词")
     # 纯向量会把第 10 页排第一，BM25 词面命中把第 20 页拉到第一
     assert got[0]["page"] == 20
+
+
+def test_select_excerpt_picks_relevant_line_and_offsets():
+    text = "CT-001 手枪局 | Navi清A外-41\n原始笔记\n原站战术图 1 / 1 · 按来源顺序排列\nBOSHGG / Anubis / CT 防守方 7 / 201"
+    s, e = select_excerpt("CT-001 的战术名称是什么？", text)
+    assert s == 0 and text[s:e].startswith("CT-001 手枪局 | Navi清A外-41")
+    assert "Navi清A外-41" in text[s:e] and len(text[s:e]) <= 180
+    s2, e2 = select_excerpt("T-081 的主题是什么？", text)
+    assert 0 <= s2 < e2 <= len(text)
+    assert e2 - s2 <= 180
+
+
+def test_select_excerpt_expands_short_hit_line():
+    text = "CT-001 手枪局\n | Navi清A外-41\n原始笔记\n" + "补充信息 " * 40
+    s, e = select_excerpt("CT-001 的战术名称是什么？", text, max_len=80)
+    assert e - s <= 80
+    assert text[s:e].startswith("CT-001 手枪局\n | Navi清A外-41")
+    assert s == 0
+
+
+def test_select_excerpt_long_line_and_fallback():
+    long_line = "无关内容 " * 60 + "目标关键词在这里出现 " + "尾部内容 " * 40
+    text = "第一行\n" + long_line + "\n最后一行"
+    s, e = select_excerpt("目标关键词是什么？", text, max_len=60)
+    assert e - s <= 60 and "目标关键词" in text[s:e]
+    s2, e2 = select_excerpt("完全不存在的问题", text, max_len=50)
+    assert s2 == 0 and text[s2:e2] == text[:50]
+
+
+def test_search_hits_include_excerpt_fields():
+    hits = [
+        make_hit(
+            "p7",
+            7,
+            "CT-001 手枪局 | Navi清A外-41\n原始笔记\n原站战术图 1 / 1",
+            1.0,
+            codes=["CT-001"],
+        )
+    ]
+    r = make_retriever(hits, top_k=1)
+    got = r.search("CT-001 的战术名称是什么？")
+    h = got[0]
+    assert h["excerpt"] == h["text"][h["excerpt_start"] : h["excerpt_end"]]
+    assert "Navi清A外-41" in h["excerpt"]
 
 
 class FakeReranker:

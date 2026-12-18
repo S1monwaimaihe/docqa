@@ -30,6 +30,7 @@ BM25_B = 0.75
 RRF_K = 60
 DENSE_WEIGHT = 0.6
 SPARSE_WEIGHT = 0.4
+EXCERPT_MAX = 180
 
 
 def tokenize(text: str) -> list[str]:
@@ -202,12 +203,17 @@ class Retriever:
 
         def make_hit(cid: str, score: float) -> dict:
             c = meta(cid)
+            text = c.get("text", "")
+            ex_start, ex_end = select_excerpt(question, text)
             return {
                 "page": c.get("page", 0),
-                "text": c.get("text", ""),
+                "text": text,
                 "score": round(float(score), 4),
                 "doc_id": c.get("doc_id", ""),
                 "filename": c.get("filename", ""),
+                "excerpt": text[ex_start:ex_end],
+                "excerpt_start": ex_start,
+                "excerpt_end": ex_end,
             }
 
         reranker = getattr(self, "reranker", None)
@@ -221,6 +227,50 @@ class Retriever:
             return [make_hit(cid, score) for cid, score in ranked]
 
         return [make_hit(cid, dense_scores.get(cid, 0.0)) for cid in order[: self.top_k]]
+
+
+def select_excerpt(question: str, text: str, max_len: int = EXCERPT_MAX) -> tuple[int, int]:
+    """在整页文本中选出与问题最相关的一段，返回 [start, end) 字符偏移。"""
+    n = len(text)
+    if n == 0:
+        return 0, 0
+    q_tokens = {t for t in tokenize(question) if len(t) > 1 or any(ch.isdigit() for ch in t)}
+    if not q_tokens:
+        q_tokens = set(tokenize(question))
+    best: tuple[int, int, int] | None = None
+    for m in re.finditer(r"[^\n]+", text):
+        s, e = m.start(), m.end()
+        while s < e and text[s].isspace():
+            s += 1
+        while e > s and text[e - 1].isspace():
+            e -= 1
+        if e <= s:
+            continue
+        overlap = set(tokenize(text[s:e])) & q_tokens
+        if not overlap:
+            continue
+        score = sum(3 if any(ch.isdigit() for ch in tok) else 1 for tok in overlap)
+        if best is None or score > best[0]:
+            best = (score, s, e)
+    if best is None:
+        s = 0
+        while s < n and text[s].isspace():
+            s += 1
+        return s, min(n, s + max_len)
+    _, s, e = best
+    if e - s > max_len:
+        lower = text[s:e].lower()
+        pos = -1
+        for tok in sorted(q_tokens, key=len, reverse=True):
+            p = lower.find(tok)
+            if p != -1 and (pos == -1 or p < pos):
+                pos = p
+        if pos < 0:
+            pos = 0
+        start = max(s, s + pos - max_len // 3)
+        return start, min(e, start + max_len)
+    # 命中行较短时向后扩展上下文，让摘录包含条目标题与说明（不跨过 max_len）
+    return s, min(n, s + max_len)
 
 
 def source_label(hit: dict) -> str:

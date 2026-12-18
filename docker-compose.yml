@@ -23,6 +23,7 @@ services:
       QDRANT_URL: http://qdrant:6333
       QDRANT_COLLECTION: docqa_chunks
       USE_RERANKER: "0"
+      USE_QUERY_REWRITE: "1"
     volumes:
       # data/ 存上传的 PDF、SQLite 注册表；模型缓存在命名卷，重启不重下
       - ./data:/app/data

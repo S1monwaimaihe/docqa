@@ -63,6 +63,11 @@ def test_store_upsert_scroll_search_delete():
     assert [h["payload"]["page"] for h in toc_hits] == [1]
     assert store.search_dense(vecs[0], limit=5, doc_id="d1", kinds=["toc"])[0]["payload"]["page"] == 2
 
+    page = store.get_page("d1", 1)
+    assert page["text"] == "CT-001 手枪局 Navi" and page["filename"] == "a.pdf"
+    assert store.get_page("d1", 99) is None
+    assert store.get_page("other", 1) is None
+
     assert store.delete_document("d1") is True
     assert store.list_documents() == []
     assert store.scroll_chunks() == []

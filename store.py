@@ -55,9 +55,14 @@ class DocumentStore:
             self._db = sqlite3.connect(":memory:", check_same_thread=False)
         else:
             Path(reg).parent.mkdir(parents=True, exist_ok=True)
-            self._db = sqlite3.connect(str(reg), check_same_thread=False)
+            self._db = sqlite3.connect(str(reg), timeout=10, check_same_thread=False)
+            try:
+                self._db.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.Error:
+                pass
         self._db.row_factory = sqlite3.Row
         with self._lock:
+            self._db.execute("PRAGMA busy_timeout=5000")
             self._db.execute(
                 """CREATE TABLE IF NOT EXISTS documents (
                     id TEXT PRIMARY KEY,
@@ -97,6 +102,14 @@ class DocumentStore:
                 )
             except Exception:
                 pass
+        try:
+            self.client.create_payload_index(
+                collection_name=self.collection,
+                field_name="page",
+                field_schema=PayloadSchemaType.INTEGER,
+            )
+        except Exception:
+            pass
 
     # ---------- 文档注册表 ----------
     @staticmethod
@@ -214,6 +227,30 @@ class DocumentStore:
                 break
         chunks.sort(key=lambda c: (c["doc_id"], c["page"]))
         return chunks
+
+    def get_page(self, doc_id: str, page: int) -> dict | None:
+        flt = Filter(
+            must=[
+                FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
+                FieldCondition(key="page", match=MatchValue(value=page)),
+            ]
+        )
+        points, _ = self.client.scroll(
+            collection_name=self.collection,
+            scroll_filter=flt,
+            limit=1,
+            with_payload=True,
+            with_vectors=False,
+        )
+        if not points:
+            return None
+        pl = points[0].payload or {}
+        return {
+            "doc_id": pl.get("doc_id", doc_id),
+            "filename": pl.get("filename", ""),
+            "page": pl.get("page", page),
+            "text": pl.get("text", ""),
+        }
 
     def search_dense(
         self,

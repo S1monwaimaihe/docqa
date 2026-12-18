@@ -7,6 +7,7 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 import app as app_mod
+from conversation import ConversationStore
 from llm import LLMError
 from rag import Retriever
 from store import DocumentStore
@@ -20,8 +21,10 @@ class FakeRetriever:
 
     def search(self, question, doc_id=None):
         return [
-            {"page": 201, "text": "T-081 非预瞄位", "score": 0.8122, "doc_id": "anubis", "filename": "anubis.pdf"},
-            {"page": 200, "text": "T-081 续", "score": 0.8041, "doc_id": "anubis", "filename": "anubis.pdf"},
+            {"page": 201, "text": "T-081 非预瞄位", "score": 0.8122, "doc_id": "anubis", "filename": "anubis.pdf",
+             "excerpt": "T-081 非预瞄位", "excerpt_start": 0, "excerpt_end": 8},
+            {"page": 200, "text": "T-081 续", "score": 0.8041, "doc_id": "anubis", "filename": "anubis.pdf",
+             "excerpt": "T-081 续", "excerpt_start": 0, "excerpt_end": 6},
         ]
 
 
@@ -54,6 +57,7 @@ def make_pdf(text: str) -> bytes:
 @pytest.fixture()
 def client(monkeypatch):
     monkeypatch.setattr(app_mod, "Retriever", FakeRetriever)
+    monkeypatch.setattr(app_mod, "ConversationStore", lambda: ConversationStore(":memory:"))
     monkeypatch.setattr(app_mod, "chat", lambda prompt: "这是回答 [第201页]")
 
     def fake_stream(prompt):
@@ -78,6 +82,7 @@ def doc_client(monkeypatch):
     retriever.refresh()
 
     monkeypatch.setattr(app_mod, "Retriever", lambda *a, **k: retriever)
+    monkeypatch.setattr(app_mod, "ConversationStore", lambda: ConversationStore(":memory:"))
     monkeypatch.setattr(app_mod, "chat", lambda prompt: "这是回答 [mini.pdf 第1页]")
 
     def fake_stream(prompt):
@@ -172,6 +177,15 @@ def test_documents_upload_list_ask_delete(doc_client):
     assert r.status_code == 200
     src = r.json()["sources"][0]
     assert src["page"] == 1 and src["doc_id"] == doc_id and src["filename"] == "mini.pdf"
+    assert "CT-001" in src["excerpt"]
+    full_text = "CT-001 Pistol Navi clear A"
+    assert src["excerpt"] == full_text[src["excerpt_start"] : src["excerpt_end"]]
+
+    page = doc_client.get(f"/documents/{doc_id}/pages/1")
+    assert page.status_code == 200
+    assert page.json()["text"] == full_text and page.json()["filename"] == "mini.pdf"
+    assert doc_client.get(f"/documents/{doc_id}/pages/99").status_code == 404
+    assert doc_client.get("/documents/no-such/pages/1").status_code == 404
 
     r = doc_client.post("/ask", json={"question": "CT-001 是什么？", "doc_id": doc_id})
     assert r.status_code == 200
@@ -208,3 +222,106 @@ def test_ask_filters_by_selected_document(doc_client, monkeypatch):
     assert all(s["doc_id"] == id_b for s in r.json()["sources"])
     assert "beta.pdf" in prompts[-1]
     assert "alpha.pdf" not in prompts[-1]
+
+
+def test_sessions_crud(client):
+    assert client.get("/sessions").json() == {"sessions": []}
+    r = client.post("/sessions")
+    assert r.status_code == 201
+    sid = r.json()["id"]
+    assert r.json()["title"] == "新对话"
+    assert [s["id"] for s in client.get("/sessions").json()["sessions"]] == [sid]
+    assert client.get("/sessions/no-such/messages").status_code == 404
+    assert client.delete("/sessions/no-such").status_code == 404
+    assert client.delete(f"/sessions/{sid}").status_code == 204
+    assert client.get("/sessions").json() == {"sessions": []}
+
+
+def test_stateless_ask_does_not_create_session(client):
+    r = client.post("/ask", json={"question": "T-081 讲了什么？"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["session_id"] is None and body["rewritten_query"] is None
+    assert body["sources"][0]["excerpt"] == "T-081 非预瞄位"
+    assert client.get("/sessions").json() == {"sessions": []}
+
+
+def test_ask_with_session_rewrites_and_saves_messages(client, monkeypatch):
+    sid = client.post("/sessions").json()["id"]
+    calls = []
+
+    def fake_rewrite(question, history):
+        calls.append((question, history))
+        return "CT-001 属于哪一方？"
+
+    monkeypatch.setattr(app_mod, "rewrite_question", fake_rewrite)
+
+    # 第一轮无历史：不调用改写，直接检索原问题并落库
+    r1 = client.post("/ask", json={"question": "CT-001 的战术名称是什么？", "session_id": sid})
+    assert r1.status_code == 200
+    assert calls == []
+    assert r1.json()["rewritten_query"] == "CT-001 的战术名称是什么？"
+    assert r1.json()["session_id"] == sid
+
+    # 第二轮有历史：调用改写，用改写后的问题检索，user 消息记录改写结果
+    r2 = client.post("/ask", json={"question": "它属于哪一方？", "session_id": sid})
+    assert r2.status_code == 200
+    assert len(calls) == 1
+    assert calls[0][0] == "它属于哪一方？"
+    assert [m["role"] for m in calls[0][1]] == ["user", "assistant"]
+    assert r2.json()["rewritten_query"] == "CT-001 属于哪一方？"
+
+    data = client.get(f"/sessions/{sid}/messages").json()
+    assert data["session"]["title"] == "CT-001 的战术名称是什么？"
+    msgs = data["messages"]
+    assert [m["role"] for m in msgs] == ["user", "assistant", "user", "assistant"]
+    assert msgs[2]["content"] == "它属于哪一方？"
+    assert msgs[2]["rewritten_query"] == "CT-001 属于哪一方？"
+    assert msgs[3]["content"].startswith("这是回答")
+    assert msgs[3]["sources"][0]["page"] == 201
+    assert msgs[3]["sources"][0]["excerpt"] == "T-081 非预瞄位"
+    assert msgs[3]["sources"][0]["filename"] == "anubis.pdf"
+
+
+def test_ask_unknown_session_404(client):
+    r = client.post("/ask", json={"question": "T-081", "session_id": "no-such"})
+    assert r.status_code == 404
+    with client.stream("POST", "/ask/stream", json={"question": "T-081", "session_id": "no-such"}) as r:
+        assert r.status_code == 404
+
+
+def test_stream_with_session_emits_query_and_saves(client, monkeypatch):
+    sid = client.post("/sessions").json()["id"]
+    # 先完成一轮，形成可供改写使用的历史
+    assert client.post("/ask", json={"question": "T-081 讲了什么？", "session_id": sid}).status_code == 200
+    monkeypatch.setattr(app_mod, "rewrite_question", lambda q, h: "T-081 续页讲了什么？")
+    with client.stream("POST", "/ask/stream", json={"question": "那续页呢？", "session_id": sid}) as r:
+        assert r.status_code == 200
+        body = "".join(r.iter_text())
+    assert "event: query" in body
+    assert '"rewritten_query": "T-081 续页讲了什么？"' in body
+    assert "event: sources" in body
+    assert '"excerpt": "T-081 非预瞄位"' in body
+    assert "event: done" in body
+    msgs = client.get(f"/sessions/{sid}/messages").json()["messages"]
+    assert [m["role"] for m in msgs] == ["user", "assistant", "user", "assistant"]
+    assert msgs[2]["content"] == "那续页呢？"
+    assert msgs[2]["rewritten_query"] == "T-081 续页讲了什么？"
+    assert msgs[3]["content"] == "这是流式回答"
+    assert msgs[3]["sources"][0]["page"] == 201
+    assert len(msgs[3]["sources"]) == 2
+
+
+def test_stream_error_with_session_does_not_save(client, monkeypatch):
+    sid = client.post("/sessions").json()["id"]
+
+    def broken(prompt):
+        raise LLMError("流中断")
+        yield ""
+
+    monkeypatch.setattr(app_mod, "chat_stream", broken)
+    with client.stream("POST", "/ask/stream", json={"question": "ping", "session_id": sid}) as r:
+        assert r.status_code == 200
+        body = "".join(r.iter_text())
+    assert "event: error" in body
+    assert client.get(f"/sessions/{sid}/messages").json()["messages"] == []

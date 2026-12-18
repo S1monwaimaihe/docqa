@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/S1monwaimaihe/docqa/actions/workflows/ci.yml/badge.svg)](https://github.com/S1monwaimaihe/docqa/actions/workflows/ci.yml)
 
-上传/管理多个 PDF 文档，基于检索增强问答并给出 `[文件名 第X页]` 引用来源；支持命令行、FastAPI 接口（含 SSE 流式）和单页网页界面。
+上传/管理多个 PDF 文档，基于检索增强进行**多轮对话问答**，给出 `[文件名 第X页]` 引用并可点击回到原文高亮验证；支持命令行、FastAPI 接口（含 SSE 流式）和单页网页界面。
 
 ## 快速开始
 
@@ -44,20 +44,29 @@ docker compose exec docqa uv run --no-sync python build_index.py
 ### 测试与评估
 
 ```powershell
-uv run pytest -q          # 31 passed：test_rag 10 / test_store 3 / test_llm 8 / test_api 10
-uv run python eval.py     # 评估集 45 题（37 正例 + 8 负例，跨 anubis / orion 两个文档），结果写入 data/eval_report.json
+uv run pytest -q                # 51 passed：test_rag 14 / test_store 3 / test_conversation 3 / test_rewrite 7 / test_llm 8 / test_api 16
+uv run python eval.py           # 单轮评估集 45 题（37 正例 + 8 负例，跨 anubis / orion），写 data/eval_report.json
+uv run python eval.py --multiturn  # 多轮改写评估集 8 题，写 data/eval_multiturn_report.json
 ```
 
 持续集成：`.github/workflows/ci.yml` 在每次 push / PR 到 `main` 时自动执行 `uv sync --frozen` 与 `uv run pytest -q`（测试用 dummy `DEEPSEEK_API_KEY`，Qdrant 用 `:memory:` 模式，无需外部服务、不调用真实模型）。
 
-最近一次评估（2026-12-17，模型 `deepseek-flash`，Qdrant 多文档模式）：
+最近一次单轮评估（2026-12-18，模型 `deepseek-flash`）：
 
 | 指标 | 结果 |
 |---|---|
 | 正例 / 负例通过 | 37/37、8/8 |
-| 平均延迟 | 1.77 s |
-| 平均 tokens | prompt 661 / completion 284（45 题合计 29736 / 12761） |
+| 平均延迟 | 1.76 s |
+| 平均 tokens | prompt 661 / completion 261（45 题合计 29736 / 11759） |
 | 与 W2 全文基线相比 | prompt 约 19.7k → 661（约 -97%） |
+
+多轮评估（`eval_multiturn.json`，8 题：跨 CT/T 条目、跨 anubis/orion 文档、追问「它 / 那 CT-012 呢 / 负责它的团队」）：
+
+| 指标 | 结果 |
+|---|---|
+| 通过 | 8/8（8 题均触发改写） |
+| 平均延迟 | 2.73 s（含改写调用 + 回答调用） |
+| 平均 tokens | prompt 795 / completion 292（合计 6362 / 2336，含改写 Prompt） |
 
 > 多文档评估使用 `fixtures/orion.pdf`（两页英文模拟文档，`doc_id=orion`），由 `eval.py` 自动入库；其中包含跨文档隔离负例（在 orion 文档下询问 CT-001 应拒答）和同页冲突负例。
 
@@ -74,38 +83,52 @@ uv run python eval.py     # 评估集 45 题（37 正例 + 8 负例，跨 anubis
 | GET | `/documents` | 文档列表 `{"documents": [{"id", "filename", "pages", "chunks", "created_at"}]}` |
 | POST | `/documents` | multipart 上传 PDF（字段 `file`），同步解析/向量化入库；201 / 400 / 409（重复）/ 413（>50MB） |
 | DELETE | `/documents/{doc_id}` | 删除文档及 Qdrant 中全部向量与上传文件，204 |
-| POST | `/ask` | `{"question": "...", "doc_id": null}` → `{"answer": "...", "sources": [{"page", "score", "doc_id", "filename"}]}` |
-| POST | `/ask/stream` | SSE 流式：`event: sources` → 多次 `data: {"delta": "..."}` → `event: done` |
+| GET | `/documents/{doc_id}/pages/{page}` | 返回整页原文 `{"doc_id","filename","page","text"}`，供引用高亮弹层使用；文档/页不存在返回 404 |
+| GET | `/sessions` | 历史会话列表，按最近更新倒序 |
+| POST | `/sessions` | 新建会话（201，返回 `id/title/created_at/updated_at`） |
+| GET | `/sessions/{id}/messages` | 返回 `{"session", "messages": [...]}`；消息含 `role/content/rewritten_query/doc_id/sources` |
+| DELETE | `/sessions/{id}` | 删除会话及消息（204） |
+| POST | `/ask` | `{"question": "...", "doc_id": null, "session_id": null}` → `{"answer", "sources", "session_id", "rewritten_query"}`；`sources` 含 `page/score/doc_id/filename/excerpt/excerpt_start/excerpt_end` |
+| POST | `/ask/stream` | SSE 流式：有 `session_id` 时先 `event: query`（含 `rewritten_query`）→ `event: sources` → 多次 `data: {"delta": "..."}` → `event: done` |
 
 - `doc_id` 可选：不传 = 检索全部文档；传入不存在文档返回 404。
+- `session_id` 可选：不传保持无状态单轮；传入时第一轮不调用改写，后续轮取最近 3 轮（6 条消息）用 LLM 改写为独立问题，改写失败/超长自动回退原问题（`USE_QUERY_REWRITE=0` 可关闭）。
+- 多轮只把「改写后的问题 + top-4 检索块」送入最终回答 Prompt，不拼接历史对话，token 不随轮次膨胀。
 - 上传文档 ID 取文件内容 sha256 前 10 位（同内容重复上传返回 409）。
 
 ## 架构
 
 ```
-static/index.html ── 文档列表/上传/删除 + fetch/ReadableStream（POST /ask/stream，解析 SSE）
+static/index.html ── 聊天式多轮界面 + 文档/会话管理 + 引用高亮弹层 + fetch/ReadableStream（SSE）
         │
         ▼
-app.py（FastAPI）── /documents（同步上传入库、列表、删除）+ /ask、/ask/stream（doc_id 可选过滤）
-        ├── ingest.py  PDF 解析 → 页级切块 + kind/codes 元数据 → bge-small-zh 向量化
-        ├── rag.py     Retriever（Qdrant 向量 + 中文 BM25 RRF + doc_id/kind 过滤；可选 reranker）
-        ├── store.py   DocumentStore：Qdrant（docqa_chunks，512 维 Cosine）+ SQLite 注册表
-        └── llm.py     chat / chat_stream → DeepSeek（超时重试、LLMError、日志）
+app.py（FastAPI）
+        ├── /documents（上传/列表/删除/整页原文）+ /sessions（会话 CRUD 与消息）
+        ├── /ask、/ask/stream：session_id → 查询改写 → 检索 → Prompt → SSE（query/sources/delta/done）→ 落库
+        ├── conversation.py  ConversationStore：SQLite sessions / messages
+        ├── rewrite.py       追问改写（最近 3 轮、截断、失败回退、USE_QUERY_REWRITE 开关）
+        ├── ingest.py        PDF 解析 → 页级切块 + kind/codes → bge-small-zh 向量化
+        ├── rag.py           Retriever（Qdrant 向量 + 中文 BM25 RRF + doc_id/kind 过滤；可选 reranker）
+        │                    + select_excerpt（按问题选原文摘录与字符偏移）
+        ├── store.py         DocumentStore：Qdrant（docqa_chunks，512 维 Cosine）+ SQLite 注册表
+        └── llm.py           chat / chat_stream → DeepSeek（超时重试、LLMError、日志）
 config.py（pydantic-settings ← .env）   log.py（统一日志格式与降噪）
-data/uploads/（上传 PDF）  data/registry.sqlite（文档注册表）  qdrant-data 卷（向量与 payload）
+data/uploads/（上传 PDF）  data/registry.sqlite（文档注册表 + 会话/消息表）  qdrant-data 卷（向量与 payload）
 ```
 
-核心过程：`ingest.py`/`build_index.py` 按页切块、打类型标签（cover / toc / section / detail）、提取 `CT-xxx`/`T-xxx` 编号并向量化写入 Qdrant → 提问时 Qdrant 按 `doc_id`/`kind` 过滤做向量召回（编号命中额外按 `codes` 过滤并 +0.5 加权），同时在内存块上计算中文二元组 BM25，RRF 融合取 top-4 → 拼出带 `[文件名 第X页]` 标记的上下文 → 模型依据资料作答并标注来源 → `eval.py` 校验关键词与引用页码是否落在期望页。
+核心过程：`ingest.py`/`build_index.py` 按页切块、打类型标签（cover / toc / section / detail）、提取 `CT-xxx`/`T-xxx` 编号并向量化写入 Qdrant → 会话追问时先用 LLM 把「它 / 那 CT-012 呢」改写成独立问题（失败回退原问题；最终回答 Prompt 不带历史，token 不随轮次增长）→ Qdrant 按 `doc_id`/`kind` 过滤做向量召回（编号命中额外按 `codes` 过滤并 +0.5 加权），同时计算中文二元组 BM25，RRF 融合取 top-4 → `select_excerpt` 为每块选出 ≤180 字的原文摘录及字符偏移；拼出带 `[文件名 第X页]` 标记的上下文 → 模型作答并标注来源 → 前端点击来源 chip 拉取整页原文并 `<mark>` 高亮摘录；`eval.py`（单轮 / `--multiturn` 多轮）校验关键词与引用页码。
 
 ## 范围与后续
 
-当前版本（A4 完成）支持**多文档 RAG 问答**：多 PDF 上传/列表/删除、按 `doc_id` 过滤、Qdrant 向量库 + SQLite 注册表、网页端选择/上传文档与文件名级引用。
+当前版本（A4 + C 完成）支持**多文档、多轮对话的可验证 RAG 问答**：多 PDF 上传/列表/删除、按 `doc_id` 过滤、Qdrant 向量库 + SQLite 注册表、会话持久化与追问改写、引用摘录/整页原文高亮、聊天式网页界面。
 
 后续可继续演进（非当前范围）：
 
+- 条目级/父子块切块与精确段落高亮（当前摘录定位到整页原文中的相关行/片段）
 - 文档数较大时的后台异步入库/进度查询（当前上传为同步返回，上限 50MB）
 - Qdrant 稀疏向量原生混合检索、rerank 精排重新评估（当前可选、默认关闭）
 - 用户鉴权、限流与多租户隔离
+- 回答反馈（👍/👎）回流评估集
 
 ## 进度
 
@@ -136,3 +159,4 @@ data/uploads/（上传 PDF）  data/registry.sqlite（文档注册表）  qdrant
 - 2026-12-17 A2 混合检索与评估集扩充：`rag.py` 增加中文二元组 BM25 + 向量 RRF 融合（`DENSE_WEIGHT=0.6` / `SPARSE_WEIGHT=0.4`），保留元数据过滤与编号加权；`eval_set.json` 从 21 题扩到 38 题（32 正例 + 6 负例，覆盖 T 进攻方、字面查询、易混淆条目、不存在编号/地图/价格等硬负例）；测试 23 passed；评估 32/32 + 6/6，平均 prompt 662 tokens
 - 2026-12-17 A3 重排序实验：`rag.py` 支持可选 CrossEncoder 重排序（`BAAI/bge-reranker-base`，粗召回 top-15 → 精排，`USE_RERANKER` 开关，默认关闭）；离线对比纯重排使 hit@1 0.969→0.844、MRR 0.984→0.917 且增加约 1.4s/次 CPU 延迟，决定不默认启用；测试增至 24 passed；模型缓存到本地 HF 缓存
 - 2026-12-17 A4 多文档与 Qdrant：新增 `store.py`（Qdrant v1.20.4 + SQLite 注册表）、`ingest.py`；`build_index.py` 改为通用入库 CLI（`--pdf/--doc-id`）；`rag.py` 改查 Qdrant 并支持 `doc_id` 过滤；`app.py` 新增 `/documents` 上传/列表/删除接口与 `/ask` 的 `doc_id`；网页端支持选择/上传/删除文档与文件名级引用；`docker-compose.yml` 新增 `qdrant` 服务；测试 31 passed；评估集扩到 45 题（37 正例 + 8 负例，含 `fixtures/orion.pdf` 多文档与跨文档负例）全过；Docker 镜像 2.18 GB 重建并端到端验证
+- 2026-12-18 C 多轮对话与引用验证：新增 `conversation.py`（SQLite sessions/messages）、`rewrite.py`（最近 3 轮改写 + 失败/空/超长回退 + `USE_QUERY_REWRITE` 开关）；`rag.py` 新增 `select_excerpt`（命中行 + 向后扩展上下文 ≤180 字、字符偏移）；`store.py` 新增 `get_page`（Qdrant 按 `doc_id+page` 取原文）；`app.py` 新增 `/sessions` CRUD、`/documents/{id}/pages/{page}`、`/ask`/SSE `session_id` 与 `rewritten_query`/`query` 事件，成功后落库消息（流式仅在完成时写）；`static/index.html` 升级聊天式多轮界面、会话下拉/新对话/删除、安全 Markdown、引用 chip 弹层原文 `<mark>` 高亮、历史回放；测试 51 passed；新增 `eval_multiturn.json` 8 题（`eval.py --multiturn`）8/8 通过（含改写调用平均延迟 2.73s/tokens prompt 795+completion 292），单轮 45 题维持 37/37 + 8/8

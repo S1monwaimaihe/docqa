@@ -1,0 +1,177 @@
+import json
+import os
+import re
+import sqlite3
+import threading
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _row_message(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "session_id": row["session_id"],
+        "role": row["role"],
+        "content": row["content"],
+        "rewritten_query": row["rewritten_query"],
+        "doc_id": row["doc_id"],
+        "sources": json.loads(row["sources_json"] or "[]"),
+        "created_at": row["created_at"],
+    }
+
+
+def _row_session(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+class ConversationStore:
+    """会话与消息持久化（SQLite，默认与文档注册表共用 data/registry.sqlite）。"""
+
+    def __init__(self, path: str | None = None) -> None:
+        raw = path or os.environ.get("DOCQA_REGISTRY", "data/registry.sqlite")
+        self.path = raw
+        if raw == ":memory:":
+            self._db = sqlite3.connect(":memory:", check_same_thread=False)
+        else:
+            p = Path(raw)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            self._db = sqlite3.connect(str(p), timeout=10, check_same_thread=False)
+            self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.row_factory = sqlite3.Row
+        self._lock = threading.RLock()
+        with self._lock:
+            self._db.execute("PRAGMA busy_timeout=5000")
+            self._db.execute(
+                """CREATE TABLE IF NOT EXISTS sessions (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    updated_seq INTEGER NOT NULL DEFAULT 0
+                )"""
+            )
+            cols = {r["name"] for r in self._db.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "updated_seq" not in cols:
+                self._db.execute("ALTER TABLE sessions ADD COLUMN updated_seq INTEGER NOT NULL DEFAULT 0")
+            self._db.execute(
+                """CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    rewritten_query TEXT,
+                    doc_id TEXT,
+                    sources_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL
+                )"""
+            )
+            self._db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)"
+            )
+            self._db.commit()
+
+    def create_session(self, title: str = "") -> dict:
+        sid = uuid.uuid4().hex[:12]
+        now = _now()
+        with self._lock:
+            seq = self._db.execute(
+                "SELECT COALESCE(MAX(updated_seq), 0) + 1 FROM sessions"
+            ).fetchone()[0]
+            self._db.execute(
+                "INSERT INTO sessions(id, title, created_at, updated_at, updated_seq) VALUES (?,?,?,?,?)",
+                (sid, title or "新对话", now, now, seq),
+            )
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
+        return _row_session(row)
+
+    def list_sessions(self) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM sessions ORDER BY updated_seq DESC, updated_at DESC, id DESC"
+            ).fetchall()
+        return [_row_session(r) for r in rows]
+
+    def get_session(self, session_id: str) -> dict | None:
+        with self._lock:
+            row = self._db.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        return _row_session(row) if row else None
+
+    def delete_session(self, session_id: str) -> bool:
+        with self._lock:
+            cur = self._db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            self._db.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+            self._db.commit()
+        return cur.rowcount > 0
+
+    def add_turn(
+        self,
+        session_id: str,
+        question: str,
+        answer: str,
+        rewritten_query: str | None = None,
+        doc_id: str | None = None,
+        sources: list[dict] | None = None,
+    ) -> tuple[dict, dict]:
+        """一次事务写入 user/assistant 两条消息，并刷新会话标题与 updated_at。"""
+        now = _now()
+        sources_json = json.dumps(sources or [], ensure_ascii=False)
+        with self._lock:
+            session = self._db.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            if session is None:
+                raise KeyError(session_id)
+            cur = self._db.execute(
+                """INSERT INTO messages(session_id, role, content, rewritten_query, doc_id, sources_json, created_at)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (session_id, "user", question, rewritten_query, doc_id, "[]", now),
+            )
+            user_id = cur.lastrowid
+            cur = self._db.execute(
+                """INSERT INTO messages(session_id, role, content, rewritten_query, doc_id, sources_json, created_at)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (session_id, "assistant", answer, None, doc_id, sources_json, now),
+            )
+            assistant_id = cur.lastrowid
+            title = session["title"]
+            if title in ("", "新对话"):
+                clean = re.sub(r"\s+", " ", question).strip()
+                title = (clean[:24] + "…") if len(clean) > 24 else clean or "新对话"
+            seq = self._db.execute(
+                "SELECT COALESCE(MAX(updated_seq), 0) + 1 FROM sessions"
+            ).fetchone()[0]
+            self._db.execute(
+                "UPDATE sessions SET title = ?, updated_at = ?, updated_seq = ? WHERE id = ?",
+                (title, now, seq, session_id),
+            )
+            self._db.commit()
+            urow = self._db.execute("SELECT * FROM messages WHERE id = ?", (user_id,)).fetchone()
+            arow = self._db.execute("SELECT * FROM messages WHERE id = ?", (assistant_id,)).fetchone()
+        return _row_message(urow), _row_message(arow)
+
+    def list_messages(self, session_id: str, limit: int | None = None) -> list[dict]:
+        with self._lock:
+            if limit is None:
+                rows = self._db.execute(
+                    "SELECT * FROM messages WHERE session_id = ? ORDER BY id ASC", (session_id,)
+                ).fetchall()
+            else:
+                rows = self._db.execute(
+                    "SELECT * FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+                    (session_id, limit),
+                ).fetchall()
+                rows = list(reversed(rows))
+        return [_row_message(r) for r in rows]
+
+    def recent_history(self, session_id: str, max_messages: int = 6) -> list[dict]:
+        messages = self.list_messages(session_id, limit=max_messages)
+        return [{"role": m["role"], "content": m["content"]} for m in messages]
