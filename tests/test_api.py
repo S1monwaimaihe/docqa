@@ -74,7 +74,41 @@ def test_index_page(client):
     r = client.get("/")
     assert r.status_code == 200
     assert "text/html" in r.headers["content-type"]
+    assert r.headers["cache-control"] == "no-cache"
     assert "docqa" in r.text
+
+
+def test_request_id_echo_and_generated(client):
+    r = client.get("/health", headers={"X-Request-ID": "req-abc-123"})
+    assert r.headers["x-request-id"] == "req-abc-123"
+    r2 = client.get("/health")
+    assert len(r2.headers["x-request-id"]) == 12
+
+
+def test_ready_ok_and_failure(doc_client, monkeypatch):
+    r = doc_client.get("/ready")
+    assert r.status_code == 200
+    assert r.json()["status"] == "ready"
+
+    def broken_ping():
+        raise RuntimeError("qdrant down")
+
+    monkeypatch.setattr(app_mod.retriever.store, "ping", broken_ping)
+    r = doc_client.get("/ready")
+    assert r.status_code == 503
+    assert r.json()["detail"]["status"] == "not_ready"
+
+
+def test_metrics_endpoint(client):
+    client.post("/ask", json={"question": "T-081 讲了什么？"})
+    r = client.get("/metrics")
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/plain")
+    body = r.text
+    assert "docqa_requests_total" in body
+    assert 'path="/ask"' in body
+    assert "docqa_chunks 2" in body
+    assert "docqa_uptime_seconds" in body
 
 
 def test_ask_ok(client):
@@ -196,6 +230,16 @@ def test_ask_filters_by_selected_document(doc_client, monkeypatch):
     assert all(s["doc_id"] == id_b for s in r.json()["sources"])
     assert "beta.pdf" in prompts[-1]
     assert "alpha.pdf" not in prompts[-1]
+
+
+def test_session_rename_endpoint(client):
+    sid = client.post("/sessions").json()["id"]
+    r = client.patch(f"/sessions/{sid}", json={"title": "  我的 会话  "})
+    assert r.status_code == 200 and r.json()["title"] == "我的 会话"
+    assert client.get("/sessions").json()["sessions"][0]["title"] == "我的 会话"
+    assert client.patch(f"/sessions/{sid}", json={"title": "   "}).status_code == 400
+    assert client.patch(f"/sessions/{sid}", json={"title": "x" * 61}).status_code == 422
+    assert client.patch("/sessions/no-such", json={"title": "x"}).status_code == 404
 
 
 def test_sessions_crud(client):

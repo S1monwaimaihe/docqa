@@ -1,11 +1,13 @@
 import json
 import logging
 import threading
+import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, Response, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -13,6 +15,7 @@ from conversation import ConversationStore
 from ingest import UPLOAD_DIR, doc_id_from_bytes, ingest_pdf
 from llm import LLMError, chat, chat_stream
 from log import setup_logging
+from metrics import metrics
 from rag import Retriever, build_prompt
 from rewrite import HISTORY_LIMIT, rewrite_question
 from store import DuplicateDocumentError
@@ -53,9 +56,35 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
+@app.middleware("http")
+async def request_context(request, call_next):
+    rid = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+    start = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        elapsed = time.perf_counter() - start
+        metrics.record(request.method, request.url.path, 500, elapsed)
+        logger.exception(
+            "rid=%s %s %s 未处理异常 elapsed=%.3fs",
+            rid, request.method, request.url.path, elapsed,
+        )
+        raise
+    elapsed = time.perf_counter() - start
+    response.headers["X-Request-ID"] = rid
+    path = request.url.path
+    if path not in ("/health", "/metrics"):
+        metrics.record(request.method, path, response.status_code, elapsed)
+        logger.info(
+            "rid=%s %s %s status=%d elapsed=%.3fs",
+            rid, request.method, path, response.status_code, elapsed,
+        )
+    return response
+
+
 @app.get("/", include_in_schema=False)
 def index() -> FileResponse:
-    return FileResponse(STATIC_DIR / "index.html")
+    return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 class AskRequest(BaseModel):
@@ -129,6 +158,10 @@ class SessionMessages(BaseModel):
     messages: list[MessageOut]
 
 
+class SessionRename(BaseModel):
+    title: str = Field(min_length=1, max_length=60)
+
+
 def _source_dict(h: dict) -> dict:
     return {
         "page": h["page"],
@@ -174,6 +207,34 @@ def _session_history(session_id: str | None) -> list[dict]:
 @app.get("/health")
 def health() -> dict:
     return {"status": "ok", "chunks": len(retriever.chunks) if retriever else 0}
+
+
+@app.get("/ready")
+def ready() -> dict:
+    """就绪检查：Qdrant 与 SQLite 均可用才返回 200。"""
+    try:
+        rt = _require_retriever()
+        rt.store.ping()
+        _require_conversations().ping()
+    except Exception as exc:
+        logger.warning("readyz 检查失败: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail={"status": "not_ready", "reason": "storage_unavailable"},
+        ) from exc
+    return {"status": "ready", "chunks": len(rt.chunks)}
+
+
+@app.get("/metrics")
+def get_metrics() -> PlainTextResponse:
+    chunks = len(retriever.chunks) if retriever is not None else 0
+    store = getattr(retriever, "store", None)
+    docs = len(store.list_documents()) if store is not None else 0
+    sessions = len(conversations.list_sessions()) if conversations is not None else 0
+    return PlainTextResponse(
+        metrics.render(chunks=chunks, documents=docs, sessions=sessions),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
 
 
 @app.get("/documents", response_model=DocumentList)
@@ -268,6 +329,18 @@ def get_session_messages(session_id: str) -> SessionMessages:
         for m in conv.list_messages(session_id)
     ]
     return SessionMessages(session=SessionOut(**session), messages=messages)
+
+
+@app.patch("/sessions/{session_id}", response_model=SessionOut)
+def rename_session(session_id: str, req: SessionRename) -> SessionOut:
+    conv = _require_conversations()
+    try:
+        session = conv.rename_session(session_id, req.title)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if session is None:
+        raise HTTPException(status_code=404, detail=f"会话不存在: {session_id}")
+    return SessionOut(**session)
 
 
 @app.delete("/sessions/{session_id}", status_code=204)

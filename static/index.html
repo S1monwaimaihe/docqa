@@ -46,12 +46,23 @@
   .sources:empty { display: none; }
   .chip { font-size: 12px; padding: 3px 10px; border-radius: 999px; background: #eef2ff; color: #3730a3; border: 1px solid #dfe4ff; cursor: pointer; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .chip:hover { background: #e0e7ff; border-color: #c7d2fe; }
+  .answer-text pre { margin: 8px 0; padding: 10px 12px; background: #f6f8fa; border-radius: 8px; overflow-x: auto; font-size: 13px; line-height: 1.55; }
+  .answer-text pre code { background: transparent; padding: 0; font-size: 13px; }
+  .answer-text a { color: #2563eb; }
+  .msg-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+  .link-btn { border: 0; background: transparent; color: #6b7280; font-size: 12px; cursor: pointer; padding: 2px 5px; border-radius: 4px; }
+  .link-btn:hover { color: #2563eb; background: #f3f4f6; }
+  .stopped { color: #9ca3af; font-style: italic; font-size: 13px; margin-top: 6px; }
+  .upload-btn:focus-visible, .ghost-btn:focus-visible, .chip:focus-visible, #ask-btn:focus-visible, #stop-btn:focus-visible, select:focus-visible, .link-btn:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
 
   .composer { display: flex; gap: 8px; margin-top: 12px; }
   #question { flex: 1; padding: 12px 14px; font-size: 15px; border: 1px solid #d1d5db; border-radius: 10px; outline: none; }
   #question:focus { border-color: #2563eb; }
   #ask-btn { padding: 0 20px; font-size: 15px; border: 0; border-radius: 10px; background: #2563eb; color: #fff; cursor: pointer; }
   #ask-btn:disabled { opacity: .5; cursor: not-allowed; }
+  #stop-btn { padding: 0 16px; font-size: 14px; border: 1px solid #d1d5db; border-radius: 10px; background: #fff; color: #1f2328; cursor: pointer; }
+  #stop-btn:hover { border-color: #b91c1c; color: #b91c1c; }
+  #stop-btn.hidden { display: none; }
   .status { min-height: 18px; margin: 8px 0 0; font-size: 13px; color: #6b7280; }
 
   .modal { position: fixed; inset: 0; background: rgba(15, 23, 42, .45); display: flex; align-items: center; justify-content: center; padding: 18px; z-index: 50; }
@@ -79,7 +90,7 @@
       <select id="doc-select" aria-label="选择文档">
         <option value="">全部文档</option>
       </select>
-      <label class="upload-btn" id="upload-label" for="file-input">
+      <label class="upload-btn" id="upload-label" for="file-input" tabindex="0" role="button" aria-label="上传 PDF">
         上传 PDF
         <input id="file-input" type="file" accept="application/pdf,.pdf" hidden>
       </label>
@@ -91,6 +102,7 @@
         <option value="">新对话 / 选择历史会话</option>
       </select>
       <button id="new-chat-btn" class="ghost-btn" type="button">新对话</button>
+      <button id="rename-chat-btn" class="ghost-btn" type="button" disabled>重命名</button>
       <button id="del-chat-btn" class="ghost-btn danger" type="button" disabled>删除会话</button>
       <span id="chat-status" class="doc-status"></span>
     </div>
@@ -101,6 +113,7 @@
   <form id="form" class="composer">
     <input id="question" maxlength="500" placeholder="例如：CT-001 的战术名称是什么？追问可用「它」「那 CT-012 呢？」" autocomplete="off">
     <button id="ask-btn" type="submit">发送</button>
+    <button id="stop-btn" class="hidden" type="button" aria-label="停止生成">停止</button>
   </form>
   <p id="status" class="status"></p>
 </main>
@@ -128,7 +141,9 @@ const fileInput = document.getElementById("file-input");
 const uploadLabel = document.getElementById("upload-label");
 const sessionSelect = document.getElementById("session-select");
 const newChatBtn = document.getElementById("new-chat-btn");
+const renameChatBtn = document.getElementById("rename-chat-btn");
 const delChatBtn = document.getElementById("del-chat-btn");
+const stopBtn = document.getElementById("stop-btn");
 const chatStatus = document.getElementById("chat-status");
 const modal = document.getElementById("modal");
 const modalTitle = document.getElementById("modal-title");
@@ -138,7 +153,10 @@ const modalClose = document.getElementById("modal-close");
 let documents = [];
 let sessions = [];
 let currentSessionId = null;
+let currentSessionTitle = "";
 let streaming = false;
+let activeController = null;
+let stopRequested = false;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -157,15 +175,56 @@ async function readError(resp) {
 }
 
 function renderMarkdown(target, text) {
-  const escaped = (text || "")
+  const blocks = [];
+  let src = text || "";
+  src = src.replace(/```[^\n`]*\n?([\s\S]*?)```/g, (_, code) => {
+    blocks.push(code.replace(/\n$/, ""));
+    return "\u0000CODE" + (blocks.length - 1) + "\u0000";
+  });
+  let html = src
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-  const html = escaped
+    .replace(/>/g, "&gt;")
     .replace(/`([^`\n]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
     .replace(/\n/g, "<br>");
+  for (let i = 0; i < blocks.length; i += 1) {
+    const code = blocks[i]
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+    html = html.replace("\u0000CODE" + i + "\u0000", "<pre><code>" + code + "</code></pre>");
+  }
   target.innerHTML = html;
+}
+
+async function copyText(text, button) {
+  const original = button ? button.textContent : "";
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      if (!ok) throw new Error("copy failed");
+    }
+    if (button) {
+      button.textContent = "已复制";
+      setTimeout(() => { button.textContent = original; }, 1200);
+    }
+  } catch (_) {
+    if (button) {
+      button.textContent = "复制失败";
+      setTimeout(() => { button.textContent = original; }, 1200);
+    }
+  }
 }
 
 function scrollBottom() {
@@ -232,8 +291,16 @@ function appendAssistantMessage(content, sources, streamingMode) {
   appendSources(sourcesEl, sources);
   bubble.appendChild(sourcesEl);
   if (streamingMode) textEl.classList.add("streaming");
+  const state = { bubble, textEl, sourcesEl, raw: content || "" };
+  const actions = el("div", "msg-actions");
+  const copyBtn = el("button", "link-btn", "复制");
+  copyBtn.type = "button";
+  copyBtn.setAttribute("aria-label", "复制回答");
+  copyBtn.addEventListener("click", () => copyText(state.raw, copyBtn));
+  actions.appendChild(copyBtn);
+  bubble.appendChild(actions);
   scrollBottom();
-  return { bubble, textEl, sourcesEl, raw: content || "" };
+  return state;
 }
 
 async function openCitation(s) {
@@ -343,17 +410,52 @@ async function deleteDocument(doc) {
   }
 }
 
+function uploadDocument(fd, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/documents");
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) onProgress(e.loaded / e.total);
+    };
+    xhr.upload.onload = () => onProgress(1);
+    xhr.onload = () => {
+      let data = null;
+      try { data = JSON.parse(xhr.responseText); } catch (_) {}
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data);
+      } else {
+        const detail = data && data.detail
+          ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail))
+          : "HTTP " + xhr.status;
+        reject(new Error(detail));
+      }
+    };
+    xhr.onerror = () => reject(new Error("网络错误"));
+    xhr.send(fd);
+  });
+}
+
+uploadLabel.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    if (!uploadLabel.classList.contains("disabled")) fileInput.click();
+  }
+});
+
 fileInput.addEventListener("change", async () => {
   const file = fileInput.files && fileInput.files[0];
   if (!file) return;
   uploadLabel.classList.add("disabled");
-  docStatus.textContent = "正在解析并建立索引：" + file.name + "（可能需要几十秒）…";
+  docStatus.textContent = "上传中 0%：" + file.name;
   try {
     const fd = new FormData();
     fd.append("file", file);
-    const resp = await fetch("/documents", { method: "POST", body: fd });
-    if (!resp.ok) throw new Error(await readError(resp));
-    const doc = await resp.json();
+    const doc = await uploadDocument(fd, (ratio) => {
+      const pct = Math.round(ratio * 100);
+      docStatus.textContent = pct >= 100
+        ? "已上传，正在解析并建立索引：" + file.name + "（可能需要几十秒）…"
+        : "上传中 " + pct + "%：" + file.name;
+    });
     await loadDocuments();
     docSelect.value = doc.id;
     docStatus.textContent = "已上传 " + doc.filename + "：" + doc.pages + " 页 / " + doc.chunks + " 块";
@@ -367,8 +469,10 @@ fileInput.addEventListener("change", async () => {
 
 function newChat() {
   currentSessionId = null;
+  currentSessionTitle = "";
   sessionSelect.value = "";
   delChatBtn.disabled = true;
+  renameChatBtn.disabled = true;
   chatStatus.textContent = "";
   showEmpty();
   input.focus();
@@ -387,14 +491,18 @@ async function loadSessions() {
       opt.textContent = s.title || "新对话";
       sessionSelect.appendChild(opt);
     }
-    if (currentSessionId && sessions.some((s) => s.id === currentSessionId)) {
+    const current = sessions.find((s) => s.id === currentSessionId);
+    if (currentSessionId && current) {
       sessionSelect.value = currentSessionId;
+      currentSessionTitle = current.title || "";
       delChatBtn.disabled = false;
+      renameChatBtn.disabled = false;
     } else if (currentSessionId) {
       newChat();
     } else {
       sessionSelect.value = "";
       delChatBtn.disabled = true;
+      renameChatBtn.disabled = true;
     }
   } catch (err) {
     chatStatus.textContent = "会话列表加载失败：" + err.message;
@@ -405,11 +513,13 @@ async function selectSession(sessionId) {
   if (!sessionId) { newChat(); return; }
   currentSessionId = sessionId;
   delChatBtn.disabled = false;
+  renameChatBtn.disabled = false;
   chatStatus.textContent = "加载会话…";
   try {
     const resp = await fetch("/sessions/" + encodeURIComponent(sessionId) + "/messages");
     if (!resp.ok) throw new Error(await readError(resp));
     const data = await resp.json();
+    currentSessionTitle = data.session.title || "";
     messagesEl.innerHTML = "";
     const msgs = data.messages || [];
     for (const m of msgs) {
@@ -436,6 +546,38 @@ newChatBtn.addEventListener("click", () => {
   if (!streaming) newChat();
 });
 
+renameChatBtn.addEventListener("click", async () => {
+  if (!currentSessionId || streaming) return;
+  const raw = prompt("会话标题（最多 60 字）", currentSessionTitle || "");
+  if (raw === null) return;
+  const title = raw.trim().slice(0, 60);
+  if (!title) {
+    chatStatus.textContent = "标题不能为空";
+    return;
+  }
+  try {
+    const resp = await fetch("/sessions/" + encodeURIComponent(currentSessionId), {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title }),
+    });
+    if (!resp.ok) throw new Error(await readError(resp));
+    const data = await resp.json();
+    currentSessionTitle = data.title || title;
+    await loadSessions();
+    chatStatus.textContent = "已重命名：" + currentSessionTitle;
+  } catch (err) {
+    chatStatus.textContent = "重命名失败：" + err.message;
+  }
+});
+
+stopBtn.addEventListener("click", () => {
+  if (activeController) {
+    stopRequested = true;
+    activeController.abort();
+  }
+});
+
 delChatBtn.addEventListener("click", async () => {
   if (!currentSessionId || streaming) return;
   if (!confirm("删除当前会话及全部消息？")) return;
@@ -458,6 +600,10 @@ form.addEventListener("submit", async (e) => {
   streaming = true;
   btn.disabled = true;
   input.value = "";
+  stopRequested = false;
+  const controller = new AbortController();
+  activeController = controller;
+  stopBtn.classList.remove("hidden");
   let assistant = null;
   let userNote = null;
 
@@ -467,7 +613,9 @@ form.addEventListener("submit", async (e) => {
       if (!resp.ok) throw new Error(await readError(resp));
       const session = await resp.json();
       currentSessionId = session.id;
+      currentSessionTitle = session.title || "";
       delChatBtn.disabled = false;
+      renameChatBtn.disabled = false;
       sessionSelect.value = currentSessionId;
     }
     userNote = appendUserMessage(question, null);
@@ -481,6 +629,7 @@ form.addEventListener("submit", async (e) => {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
+      signal: controller.signal,
     });
     if (!resp.ok) throw new Error(await readError(resp));
 
@@ -537,16 +686,27 @@ form.addEventListener("submit", async (e) => {
     if (buffer.trim()) handleBlock(buffer);
     if (statusEl.textContent !== "完成") statusEl.textContent = "完成";
   } catch (err) {
-    statusEl.textContent = "";
-    if (assistant) {
-      assistant.sourcesEl.innerHTML = "";
-      assistant.textEl.innerHTML = "";
-      assistant.textEl.appendChild(el("div", "error", "请求失败：" + err.message));
+    if (stopRequested || err.name === "AbortError") {
+      if (assistant) {
+        assistant.textEl.classList.remove("streaming");
+        assistant.bubble.appendChild(el("div", "stopped", "已停止生成"));
+      }
+      statusEl.textContent = "已停止生成";
     } else {
-      statusEl.textContent = "请求失败：" + err.message;
+      statusEl.textContent = "";
+      if (assistant) {
+        assistant.sourcesEl.innerHTML = "";
+        assistant.textEl.innerHTML = "";
+        assistant.textEl.appendChild(el("div", "error", "请求失败：" + err.message));
+      } else {
+        statusEl.textContent = "请求失败：" + err.message;
+      }
     }
   } finally {
     if (assistant) assistant.textEl.classList.remove("streaming");
+    activeController = null;
+    stopRequested = false;
+    stopBtn.classList.add("hidden");
     streaming = false;
     btn.disabled = false;
     await loadSessions();

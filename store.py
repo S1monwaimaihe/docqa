@@ -349,6 +349,13 @@ class DocumentStore:
                 raise
         return True
 
+    def ping(self) -> bool:
+        """就绪检查：Qdrant 可访问且 SQLite 可查询。"""
+        self.client.get_collections()
+        with self._lock:
+            self._db.execute("SELECT 1").fetchone()
+        return True
+
     def close(self) -> None:
         with self._lock:
             try:

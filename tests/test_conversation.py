@@ -44,6 +44,20 @@ def test_session_crud_and_turn():
     assert cs.delete_session(s["id"]) is False
 
 
+def test_rename_session():
+    cs = ConversationStore(":memory:")
+    s = cs.create_session()
+    renamed = cs.rename_session(s["id"], "  我的   会话  ")
+    assert renamed["title"] == "我的 会话"
+    assert cs.get_session(s["id"])["title"] == "我的 会话"
+    long_title = "标" * 80
+    assert len(cs.rename_session(s["id"], long_title)["title"]) == 60
+    assert cs.rename_session("missing", "标题") is None
+    with pytest.raises(ValueError):
+        cs.rename_session(s["id"], "   ")
+    assert cs.ping() is True
+
+
 def test_add_turn_unknown_session_raises():
     cs = ConversationStore(":memory:")
     with pytest.raises(KeyError):

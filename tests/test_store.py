@@ -10,7 +10,6 @@ from store import DocumentStore, DuplicateDocumentError
 from tests.helpers import FakeEmbedModel, make_pdf
 
 
-
 def make_store() -> DocumentStore:
     return DocumentStore(url=":memory:", collection="test_chunks", registry_path=":memory:")
 

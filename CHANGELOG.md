@@ -378,3 +378,24 @@ curl http://localhost:8000/health
 - `uv run pytest -q` → **71 passed**
 - `Dockerfile` 增加 `COPY constants.py`；重建并启动 Docker 栈后校验 `docqa` healthy、原有 `anubis`（201 块）+ `mirage`（240 块）文档保留、`/health` → `chunks: 441`、旧库自动写入 `index_meta` 正常
 - 检索排序/改写/回答 Prompt 未改变，单轮 45 题（37/37 + 8/8）与多轮 8 题（8/8）基线仍适用；来源 `score` 语义由“向量相似度”调整为“最终排序分”，并保留 `vector_score` 等分字段
+
+---
+
+## 12. P2 体验、可观测性与质量门禁（2026-12-18 继续）
+
+| 方向 | 修改 |
+|---|---|
+| 可观测性/就绪 | 新增 `metrics.py`（线程安全进程内指标，动态路由模板归一化 + Prometheus 文本）；`app.py` 新增 `GET /metrics`、`GET /ready`（Qdrant + SQLite ping，失败 503）与 HTTP 中间件：透传/生成 `X-Request-ID`、记录 `rid/method/path/status/elapsed` 访问日志、异常记录 500；`/health`、`/metrics` 不计入请求指标 |
+| 会话管理 | `ConversationStore.rename_session` + `PATCH /sessions/{id}`（标题空白归一化、上限 60 字；空标题 400、未知 404、超长 422）；`ConversationStore.ping()` |
+| 前端体验 | 流式回答支持**停止**（`AbortController`，停止后显示“已停止生成”）；每个助手回答提供**复制**；会话栏新增**重命名**；上传改 XHR 并显示**进度百分比**；Markdown 支持围栏代码块、http/https 链接、粗体/行内代码（仍先转义后渲染）；标题/会话按钮/上传标签键盘可访问与 `focus-visible`；首页返回 `Cache-Control: no-cache` |
+| 评估稳健性 | `eval.py` 关键词匹配忽略空白与大小写（`has_all_keywords / has_any_keyword`），避免“2 套”与“2套”误判；单测覆盖 |
+| 质量门禁 | dev 依赖新增 `ruff`、`pytest-cov`；`pyproject.toml` 配置 ruff（`E4,E7,E9,F,I`）与 coverage；CI 新增 `qdrant/qdrant:v1.20.4` service 容器、`QDRANT_TEST_URL`、`ruff check .`、`pytest --cov=. --cov-fail-under=80`（实测 90.43%） |
+| 真实 Qdrant 集成测试 | 新增 `tests/test_qdrant_integration.py`（设置 `QDRANT_TEST_URL` 运行）：远程集合建索引、upsert/scroll/filter/get_page、同 doc_id 重入库清理旧点、元数据不一致报错、recreate 清空；结束清理临时集合 |
+| 运维 | `docker-compose.yml` 为 `qdrant` 与 `docqa` 增加 `json-file` 日志轮转（10MB × 3）；`Dockerfile` 拷贝新增的 `metrics.py` |
+
+**验证（P2 后）**：
+
+- `uv run ruff check .` → `All checks passed!`
+- `QDRANT_TEST_URL=http://127.0.0.1:6333 uv run pytest -q --cov=. --cov-report=term --cov-fail-under=80` → **80 passed**，覆盖率 **90.43%**（未设 `QDRANT_TEST_URL` 时 79 passed / 1 skipped）
+- 测试分布：test_rag 15 / test_store 8 / test_conversation 4 / test_rewrite 7 / test_llm 14 / test_api 24 / test_config 2 / test_eval 3 / test_metrics 2 / test_qdrant_integration 1
+- Docker 重建后验证：`docqa` healthy、文档/会话保留；`/ready`、`/metrics`、`PATCH /sessions/{id}`、首页新控件与 `Cache-Control: no-cache` 生效；日志轮转配置生效

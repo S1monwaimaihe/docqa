@@ -108,6 +108,25 @@ class ConversationStore:
             row = self._db.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
         return _row_session(row) if row else None
 
+    def rename_session(self, session_id: str, title: str) -> dict | None:
+        clean = re.sub(r"\s+", " ", title).strip()
+        if not clean:
+            raise ValueError("会话标题不能为空")
+        with self._lock:
+            session = self._db.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            if session is None:
+                return None
+            seq = self._db.execute(
+                "SELECT COALESCE(MAX(updated_seq), 0) + 1 FROM sessions"
+            ).fetchone()[0]
+            self._db.execute(
+                "UPDATE sessions SET title = ?, updated_at = ?, updated_seq = ? WHERE id = ?",
+                (clean[:60], _now(), seq, session_id),
+            )
+            self._db.commit()
+            row = self._db.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        return _row_session(row)
+
     def delete_session(self, session_id: str) -> bool:
         with self._lock:
             cur = self._db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
@@ -176,6 +195,11 @@ class ConversationStore:
     def recent_history(self, session_id: str, max_messages: int = 6) -> list[dict]:
         messages = self.list_messages(session_id, limit=max_messages)
         return [{"role": m["role"], "content": m["content"]} for m in messages]
+
+    def ping(self) -> bool:
+        with self._lock:
+            self._db.execute("SELECT 1").fetchone()
+        return True
 
     def close(self) -> None:
         with self._lock:

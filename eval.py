@@ -19,6 +19,21 @@ FIXTURE_DOCS = {"orion": Path("fixtures/orion.pdf")}
 logger = logging.getLogger("docqa.eval")
 
 
+def normalize_text(text: str) -> str:
+    """关键词比较时忽略大小写与空白（如「2 套」可匹配「2套」）。"""
+    return re.sub(r"\s+", "", (text or "").lower())
+
+
+def has_all_keywords(answer: str, keywords: list[str]) -> bool:
+    norm = normalize_text(answer)
+    return all(normalize_text(k) in norm for k in keywords)
+
+
+def has_any_keyword(answer: str, keywords: list[str]) -> bool:
+    norm = normalize_text(answer)
+    return any(normalize_text(k) in norm for k in keywords)
+
+
 def _short_err(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"[:240]
 
@@ -118,11 +133,10 @@ def run_single(retriever: Retriever) -> None:
                     ok_flag = any(k in answer for k in ("没有提到", "未提到", "未提及"))
                     detail = "拒答" if ok_flag else "疑似编造"
                 else:
-                    answer_l = answer.lower()
-                    kw_ok = all(k.lower() in answer_l for k in it.get("keywords", []))
+                    kw_ok = has_all_keywords(answer, it.get("keywords", []))
                     any_keywords = it.get("keywords_any", [])
                     if any_keywords:
-                        kw_ok = kw_ok and any(k.lower() in answer_l for k in any_keywords)
+                        kw_ok = kw_ok and has_any_keyword(answer, any_keywords)
                     cite_ok = bool(pages & set(it.get("pages", [])))
                     ok_flag = kw_ok and cite_ok
                     detail = f"关键{'✓' if kw_ok else '✗'} 引用{'✓' if cite_ok else '✗'}"
@@ -210,8 +224,7 @@ def run_multiturn(retriever: Retriever) -> None:
                 answer = chat(build_prompt(rewritten, hits))
                 elapsed = time.perf_counter() - t0
                 pages = cited_pages(answer)
-                answer_l = answer.lower()
-                kw_ok = all(k.lower() in answer_l for k in it.get("keywords", []))
+                kw_ok = has_all_keywords(answer, it.get("keywords", []))
                 cite_ok = bool(pages & set(it.get("pages", [])))
                 ok_flag = kw_ok and cite_ok
                 detail = f"关键{'✓' if kw_ok else '✗'} 引用{'✓' if cite_ok else '✗'}"

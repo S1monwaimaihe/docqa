@@ -4,6 +4,15 @@ import logging
 from llm import LLMError
 
 
+def test_keyword_matching_ignores_whitespace_and_case():
+    import eval as eval_mod
+
+    assert eval_mod.has_all_keywords("有 2 套道具，编号 CT-001", ["2套", "ct-001"])
+    assert not eval_mod.has_all_keywords("有 3 套道具", ["2套"])
+    assert eval_mod.has_any_keyword("共有两套方案", ["两套", "2套"])
+    assert not eval_mod.has_any_keyword("没有相关内容", ["两套", "2套"])
+
+
 def test_run_single_continues_after_item_error_and_writes_report(tmp_path, monkeypatch):
     import eval as eval_mod
 

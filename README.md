@@ -46,12 +46,14 @@ docker compose exec docqa uv run --no-sync python build_index.py
 ### 测试与评估
 
 ```powershell
-uv run pytest -q                # 71 passed：test_rag 15 / test_store 8 / test_conversation 3 / test_rewrite 7 / test_llm 14 / test_api 20 / test_config 2 / test_eval 2
+uv run ruff check .             # 代码检查（E/F/I 规则）
+$env:QDRANT_TEST_URL="http://localhost:6333"; uv run pytest -q
+# 80 passed（含 1 个真实 Qdrant 集成测试）；未设置 QDRANT_TEST_URL 时为 79 passed, 1 skipped
 uv run python eval.py           # 单轮评估集 45 题（37 正例 + 8 负例，跨 anubis / orion），写 data/eval_report.json
 uv run python eval.py --multiturn  # 多轮改写评估集 8 题，写 data/eval_multiturn_report.json
 ```
 
-持续集成：`.github/workflows/ci.yml` 在每次 push / PR 到 `main` 时自动执行 `uv sync --frozen` 与 `uv run pytest -q`（测试用 dummy `DEEPSEEK_API_KEY`，Qdrant 用 `:memory:` 模式，无需外部服务、不调用真实模型）。
+持续集成：`.github/workflows/ci.yml` 在每次 push / PR 到 `main` 时启动 `qdrant/qdrant:v1.20.4` service，执行 `uv sync --frozen` → `uv run ruff check .` → `uv run pytest -q --cov=. --cov-fail-under=80`（dummy `DEEPSEEK_API_KEY`、不调用真实模型；覆盖率门槛 80%，当前 90.4%）。
 
 最近一次单轮评估（2026-12-18，模型 `deepseek-flash`，P0 加固后）：
 
@@ -87,7 +89,9 @@ docker compose run --rm docqa python -c "from huggingface_hub import snapshot_do
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/` | 单页网页界面（`static/index.html`，含文档选择/上传/删除） |
-| GET | `/health` | 健康检查，返回切块数 |
+| GET | `/health` | 健康检查，返回切块数（进程存活） |
+| GET | `/ready` | 就绪检查：Qdrant + SQLite 均可用返回 200 `{"status":"ready","chunks":N}`，否则 503 |
+| GET | `/metrics` | Prometheus 文本指标：请求计数/耗时、文档数、页块数、会话数、进程运行时长（单 worker 进程内统计） |
 | GET | `/documents` | 文档列表 `{"documents": [{"id", "filename", "pages", "chunks", "created_at"}]}` |
 | POST | `/documents` | multipart 上传 PDF（字段 `file`），同步解析/向量化入库；201 / 400 / 409（重复）/ 413（>50MB） |
 | DELETE | `/documents/{doc_id}` | 删除文档及 Qdrant 中全部向量与上传文件，204 |
@@ -95,6 +99,7 @@ docker compose run --rm docqa python -c "from huggingface_hub import snapshot_do
 | GET | `/sessions` | 历史会话列表，按最近更新倒序 |
 | POST | `/sessions` | 新建会话（201，返回 `id/title/created_at/updated_at`） |
 | GET | `/sessions/{id}/messages` | 返回 `{"session", "messages": [...]}`；消息含 `role/content/rewritten_query/doc_id/sources` |
+| PATCH | `/sessions/{id}` | 重命名会话 `{"title": "..."}`（1–60 字，空白归一化，返回更新后的会话） |
 | DELETE | `/sessions/{id}` | 删除会话及消息（204） |
 | POST | `/ask` | `{"question": "...", "doc_id": null, "session_id": null}` → `{"answer", "sources", "session_id", "rewritten_query"}`；`sources` 含 `page/score/vector_score/fusion_score/rerank_score/doc_id/filename/excerpt/excerpt_start/excerpt_end` |
 | POST | `/ask/stream` | SSE 流式：有 `session_id` 时先 `event: query`（含 `rewritten_query`）→ `event: sources` → 多次 `data: {"delta": "..."}` → `event: done` |
@@ -106,6 +111,12 @@ docker compose run --rm docqa python -c "from huggingface_hub import snapshot_do
 - **相关度字段**：`score` 为最终排序分（未重排时 = `fusion_score` 即 RRF 融合分，开启重排时 = `rerank_score`），保证来源顺序与 `score` 单调一致；`vector_score` 为 Qdrant 向量余弦相似度（含编号 +0.5 加权）；前端来源 chip 显示“综合分”，悬停可见向量相似度。
 - **索引元数据与重建**：`embed_model / embed_dim / schema_version` 记录在 `registry.sqlite` 的 `index_meta` 表，启动时校验 Qdrant 集合维度与元数据；更换 embedding 模型/维度会直接报错并提示执行 `uv run python build_index.py --recreate`（清空当前 Qdrant 集合、文档注册表与元数据，**会话记录保留**，需重新入库文档）。
 - **写入一致性**：入库/删除若 Qdrant 或 SQLite 任一步失败，会回滚旧向量与注册表并记录异常；payload 索引创建失败记录 warning 不静默吞掉；服务退出时关闭 Qdrant 客户端与两个 SQLite 连接。
+
+## 可观测性与前端体验
+
+- **请求链路**：所有响应带 `X-Request-ID`（可传入透传，否则生成 12 位 ID）；访问日志记录 `rid / method / path / status / elapsed`；`/metrics` 按路由模板归一化动态路径（避免基数爆炸），`/health`、`/metrics` 自身不计入请求指标。
+- **前端交互**：流式生成支持**停止**（`AbortController`，被停止的回合不完整生成、服务端未完成时不落库）、助手回答**复制**、会话**重命名**、PDF 上传**进度百分比**；Markdown 支持粗体、行内代码、围栏代码块与 http/https 链接（先 HTML 转义再渲染，防 XSS）；首页返回 `Cache-Control: no-cache` 避免升级后旧页面缓存；上传标签支持键盘 Enter/Space，交互控件带 `aria-label` 与 `focus-visible` 样式。
+- **容器日志**：`docker-compose.yml` 为两个服务配置 `json-file` 日志轮转（单文件 10MB × 3）。
 
 ## 架构
 
@@ -173,3 +184,4 @@ data/uploads/（上传 PDF）  data/registry.sqlite（文档注册表 + 会话/�
 - 2026-12-18 C 多轮对话与引用验证：新增 `conversation.py`（SQLite sessions/messages）、`rewrite.py`（最近 3 轮改写 + 失败/空/超长回退 + `USE_QUERY_REWRITE` 开关）；`rag.py` 新增 `select_excerpt`（命中行 + 向后扩展上下文 ≤180 字、字符偏移）；`store.py` 新增 `get_page`（Qdrant 按 `doc_id+page` 取原文）；`app.py` 新增 `/sessions` CRUD、`/documents/{id}/pages/{page}`、`/ask`/SSE `session_id` 与 `rewritten_query`/`query` 事件，成功后落库消息（流式仅在完成时写）；`static/index.html` 升级聊天式多轮界面、会话下拉/新对话/删除、安全 Markdown、引用 chip 弹层原文 `<mark>` 高亮、历史回放；测试 53 passed（含真实调用 `rewrite_question -> rewrite.chat` 的集成测试：首轮不调用、追问调用并清洗、`LLMError` 回退、流式 query 事件与检索用改写问题）；新增 `eval_multiturn.json` 8 题（`eval.py --multiturn`）8/8 通过（含改写调用平均延迟 2.73s/tokens prompt 795+completion 292），单轮 45 题维持 37/37 + 8/8
 - 2026-12-18 P0 加固：配置收口到 `config.Settings`（`.env` 对 Qdrant/registry/改写/重排开关全部生效）；`llm.py` 流式网络/JSON/缺字段异常统一转 `LLMError`、`app.py` 未预期异常也发安全 `error` 事件；`Retriever` 增加 `RLock`/原子刷新并补并发失败保护测试；`build_prompt` 加提示注入防护声明、上传加 `%PDF-` 魔数校验；Qdrant 端口改为仅绑定 `127.0.0.1:6333`；`eval.py` 结束自动清理 `orion` 夹具、单题异常记 `ERROR` 不中断并移除 token 统计 handler；清理 `ask.py/qa.py/rag_qa.py/probe_pdf.py` 与遗留 `data/index.json`/`embeddings.npy`；测试 65 passed；单轮 45 题 37/37 + 8/8、多轮 8 题 8/8（errors 0），评估后文档库仅保留原有 2 个文档
 - 2026-12-18 P1 工程加固：新增 `constants.py` 收敛 `EMBED_MODEL/EMBED_DIM/RERANK_MODEL/INDEX_SCHEMA_VERSION/ID_RE`；`store.py` 增加 `index_meta` 元数据/维度校验与 `--recreate`、写入/删除失败回滚旧向量、payload 索引失败记录 warning、`close()`；`rag.py` 拆分最终排序分与 `vector_score/fusion_score/rerank_score`，`app.py` 抽取共用 `_prepare_ask` 并在 lifespan 关闭资源；前端引用高亮优先后端偏移校验再回退 `indexOf`、chip 显示综合分；测试抽出 `tests/helpers.py` 并新增存储元数据/回滚/索引告警/lifecycle 测试，共 71 passed；README 补充 Docker 开启 reranker 缓存命令
+- 2026-12-18 P2 体验/可观测性/质量门禁：新增 `metrics.py`、`GET /metrics`、`GET /ready`、`X-Request-ID` 与访问日志中间件、`PATCH /sessions/{id}` 重命名、首页 `no-cache`；前端新增停止生成（AbortController）、复制回答、会话重命名、上传进度、代码块/链接 Markdown、键盘可访问性与 focus 样式；评估关键词比较忽略空白/大小写；dev 依赖新增 `ruff`、`pytest-cov`，CI 增加 Qdrant service 容器 + ruff + 覆盖率门槛 80%（实测 90.4%）；新增真实 Qdrant 集成测试 `tests/test_qdrant_integration.py`；compose 日志轮转 10MB×3；测试 80 passed（未设 `QDRANT_TEST_URL` 时 79 passed / 1 skipped）
