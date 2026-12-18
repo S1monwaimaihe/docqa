@@ -483,3 +483,29 @@ curl http://localhost:8000/health
 - 多轮：**8/8**（8 题均触发改写），errors 0；平均延迟 7.71s，prompt 856 / completion 300（合计 6852 / 2403）。
 - 评估后 `/documents` 仍仅 `anubis` + `mirage`，夹具自动清理；未改变线上问答/检索代码，Docker 无需重建。
 - 测试：单测/集成由 80 → **82 passed**（新增 2 个评估匹配测试）；ruff 通过。
+
+---
+
+## 16. 回答附带引用页图片（2026-12-18 继续）
+
+### 背景与调研
+
+- 现有回答只有文字 + 页码引用；用户希望同时看到文档中与答案相关的图片。
+- 检查 `data/anubis-CT&T-20261216.pdf`：201 页中 191 个正文页每页恰好 1 张内嵌 JPEG（如第 7 页 1584×891、第 29 页 1024×1024），内容为原站战术截图；封面/目录/分区页无图。因此可直接提取内嵌图，无需整页截图或 OCR。
+
+### 实现
+
+| 模块 | 内容 |
+|---|---|
+| `images.py`（新增） | `resolve_source_pdf`（`data/uploads/{doc_id}.pdf` → `data/{filename}`）；`page_images` 按需提取 PDF 页内嵌图：Pillow 转 RGB JPEG、过滤边长 <64px 图标、按面积降序最多 6 张、缓存到 `data/images/{doc_id}/{page}/` + `manifest.json`（记录源文件 size/mtime_ns 指纹，源文件变化自动重建）；`get_image_file`、`remove_document_images`；线程锁保护 |
+| `app.py` | 新增 `GET /documents/{doc_id}/pages/{page}/images`（元数据+URL）与 `GET /documents/{doc_id}/pages/{page}/images/{index}`（JPEG，缓存头 1 小时）；删除文档同步清理图片缓存；无源 PDF/无图返回空列表；文档不存在 404 |
+| 前端 | 助手回答完成后解析答案中的 `第X页` 引用（支持 `第7、9页`/区间），只加载被引用来源页的图片，在来源 chip 下方显示“相关图片（来自引用页）”缩略图卡片；点击复用原文弹层放大显示，Esc/遮罩关闭；历史会话回放同样自动加载；停止生成/无引用/拒答不显示图片 |
+| 依赖/镜像 | `uv add pillow`（Pillow 13.0.0）；`Dockerfile` 拷贝 `images.py`；`mypy` 配置加入 `images.py`（12 个生产模块） |
+| 测试 | 新增 `tests/test_images.py` 4 例（提取+缓存+清理、filename 回退、坏 PDF 容错、删除不存在缓存幂等）；`test_api.py` 新增图片接口测试（元数据/JPEG/Cache-Control/404/空页）；`tests/helpers.py` 新增 `make_pdf_with_image`；E2E 增加缩略图显示与弹层放大、历史回放图片恢复断言 |
+
+### 验证
+
+- `uv run ruff check .`、`uv run mypy`（12 files）通过
+- `QDRANT_TEST_URL=http://127.0.0.1:6333 uv run pytest -q --cov=. --cov-fail-under=80` → **87 passed**，覆盖率 **90.28%**
+- `uv run pytest -q e2e --no-cov` → **4 passed**（含图片缩略图与放大校验）
+- Docker 重建后 `GET /documents/anubis/pages/7/images` 返回 1 张 1584×891 JPEG，前端图片接口可用；`mirage` 源 PDF 缺失时返回空列表（需重新上传原 PDF 后才能提取其图片；文本索引与问答不受影响）

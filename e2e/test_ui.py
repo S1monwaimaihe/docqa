@@ -42,6 +42,16 @@ def test_chat_citation_highlight_turn_rewrite_replay_and_copy(page):
     page.keyboard.press("Escape")
     expect(page.locator("#modal")).to_be_hidden()
 
+    # 引用页内嵌图片：显示缩略图，点击可放大查看
+    expect(page.locator(".answer-images img")).to_be_visible()
+    expect(page.locator(".answer-images .image-caption")).to_contain_text("第1页")
+    page.locator(".image-card").first.click()
+    expect(page.locator("#modal")).to_be_visible()
+    expect(page.locator("#modal-title")).to_contain_text("图片")
+    expect(page.locator(".page-image-full")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator("#modal")).to_be_hidden()
+
     # 复制回答
     copy_btn = page.locator(".msg.assistant .link-btn").first
     copy_btn.click()
@@ -64,6 +74,7 @@ def test_chat_citation_highlight_turn_rewrite_replay_and_copy(page):
     expect(page.locator(".msg.assistant .chip")).to_have_count(2)
     expect(page.locator(".msg.user .rewrite-note").nth(1)).to_be_visible()
     expect(page.locator(".msg.assistant .link-btn")).to_have_count(2)
+    expect(page.locator(".msg.assistant .image-card")).to_have_count(2)
 
 
 def test_rename_and_delete_session(page):

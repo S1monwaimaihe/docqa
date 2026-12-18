@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from conversation import ConversationStore
+from images import get_image_file, page_images, remove_document_images
 from ingest import UPLOAD_DIR, doc_id_from_bytes, ingest_pdf
 from llm import LLMError, chat, chat_stream
 from log import setup_logging
@@ -283,8 +284,43 @@ def delete_document(doc_id: str) -> Response:
         if not rt.store.delete_document(doc_id):
             raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
         (UPLOAD_DIR / f"{doc_id}.pdf").unlink(missing_ok=True)
+        remove_document_images(doc_id)
         rt.refresh()
     return Response(status_code=204)
+
+
+@app.get("/documents/{doc_id}/pages/{page}/images")
+def list_page_images(doc_id: str, page: int) -> dict:
+    rt = _require_retriever()
+    doc = rt.store.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
+    entries = page_images(doc, page)
+    return {
+        "doc_id": doc_id,
+        "page": page,
+        "images": [
+            {
+                "index": e["index"],
+                "width": e["width"],
+                "height": e["height"],
+                "url": f"/documents/{doc_id}/pages/{page}/images/{e['index']}",
+            }
+            for e in entries
+        ],
+    }
+
+
+@app.get("/documents/{doc_id}/pages/{page}/images/{index}")
+def get_page_image(doc_id: str, page: int, index: int) -> FileResponse:
+    rt = _require_retriever()
+    doc = rt.store.get_document(doc_id)
+    if doc is None:
+        raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
+    path = get_image_file(doc, page, index)
+    if path is None:
+        raise HTTPException(status_code=404, detail="图片不存在")
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=3600"})
 
 
 @app.get("/documents/{doc_id}/pages/{page}", response_model=PageOut)

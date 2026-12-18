@@ -46,6 +46,16 @@
   .sources:empty { display: none; }
   .chip { font-size: 12px; padding: 3px 10px; border-radius: 999px; background: #eef2ff; color: #3730a3; border: 1px solid #dfe4ff; cursor: pointer; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .chip:hover { background: #e0e7ff; border-color: #c7d2fe; }
+  .answer-images { margin-top: 10px; }
+  .answer-images:empty { display: none; }
+  .images-title { font-size: 12px; color: #6b7280; margin-bottom: 6px; }
+  .image-grid { display: flex; flex-wrap: wrap; gap: 8px; }
+  .image-card { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 4px; border: 1px solid #e5e7eb; border-radius: 8px; background: #fafafa; cursor: pointer; max-width: 220px; color: inherit; text-align: left; }
+  .image-card:hover { border-color: #2563eb; }
+  .image-card img { width: 100%; height: auto; max-height: 150px; object-fit: contain; border-radius: 5px; display: block; background: #fff; }
+  .image-caption { font-size: 11px; color: #6b7280; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .page-image-full { display: block; max-width: 100%; height: auto; margin: 0 auto 8px; border-radius: 8px; }
+  .image-card:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
   .answer-text pre { margin: 8px 0; padding: 10px 12px; background: #f6f8fa; border-radius: 8px; overflow-x: auto; font-size: 13px; line-height: 1.55; }
   .answer-text pre code { background: transparent; padding: 0; font-size: 13px; }
   .answer-text a { color: #2563eb; }
@@ -290,8 +300,18 @@ function appendAssistantMessage(content, sources, streamingMode) {
   const sourcesEl = el("div", "sources");
   appendSources(sourcesEl, sources);
   bubble.appendChild(sourcesEl);
+  const imagesEl = el("div", "answer-images");
+  bubble.appendChild(imagesEl);
   if (streamingMode) textEl.classList.add("streaming");
-  const state = { bubble, textEl, sourcesEl, raw: content || "" };
+  const state = {
+    bubble,
+    textEl,
+    sourcesEl,
+    imagesEl,
+    raw: content || "",
+    sources: sources || [],
+    imagesToken: 0,
+  };
   const actions = el("div", "msg-actions");
   const copyBtn = el("button", "link-btn", "复制");
   copyBtn.type = "button";
@@ -300,7 +320,88 @@ function appendAssistantMessage(content, sources, streamingMode) {
   actions.appendChild(copyBtn);
   bubble.appendChild(actions);
   scrollBottom();
+  if (!streamingMode && state.sources.length) renderAnswerImages(state, state.sources);
   return state;
+}
+
+function extractCitedPages(text) {
+  const pages = new Set();
+  const re = /第\s*(\d+(?:\s*[-–—、,，]\s*\d+)*)\s*页/g;
+  let m;
+  while ((m = re.exec(text || "")) !== null) {
+    const nums = (m[1].match(/\d+/g) || []).map(Number);
+    if (nums.length === 1) pages.add(nums[0]);
+    else if (nums.length >= 2) {
+      const start = Math.min(nums[0], nums[nums.length - 1]);
+      const end = Math.max(nums[0], nums[nums.length - 1]);
+      for (let n = start; n <= end && n - start < 20; n += 1) pages.add(n);
+    }
+  }
+  return pages;
+}
+
+async function renderAnswerImages(state, sources) {
+  if (!state.imagesEl || !sources || !sources.length) return;
+  const cited = extractCitedPages(state.raw || "");
+  if (!cited.size) return;
+  const chosen = [];
+  const seen = new Set();
+  for (const s of sources) {
+    if (!s.doc_id || !s.page || !cited.has(Number(s.page))) continue;
+    const key = s.doc_id + ":" + s.page;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    chosen.push(s);
+  }
+  if (!chosen.length) return;
+  const token = (state.imagesToken || 0) + 1;
+  state.imagesToken = token;
+  const cards = [];
+  for (const s of chosen) {
+    try {
+      const resp = await fetch(
+        "/documents/" + encodeURIComponent(s.doc_id) + "/pages/" + encodeURIComponent(s.page) + "/images"
+      );
+      if (!resp.ok) continue;
+      const data = await resp.json();
+      for (const image of data.images || []) cards.push({ source: s, image });
+    } catch (_) {}
+  }
+  if (state.imagesToken !== token) return;
+  state.imagesEl.innerHTML = "";
+  if (!cards.length) return;
+  const grid = el("div", "image-grid");
+  for (const { source, image } of cards) {
+    const card = el("button", "image-card");
+    card.type = "button";
+    const label = (source.filename || "文档") + " 第" + source.page + "页 图片";
+    card.setAttribute("aria-label", "查看" + label);
+    const im = document.createElement("img");
+    im.src = image.url;
+    im.alt = label;
+    im.loading = "lazy";
+    card.appendChild(im);
+    card.appendChild(el("span", "image-caption", (source.filename || "文档") + " · 第" + source.page + "页"));
+    card.addEventListener("click", () => openPageImage(source, image));
+    grid.appendChild(card);
+  }
+  state.imagesEl.appendChild(el("div", "images-title", "相关图片（来自引用页）"));
+  state.imagesEl.appendChild(grid);
+  scrollBottom();
+}
+
+function openPageImage(source, image) {
+  modalTitle.textContent = (source.filename || "文档") + " · 第" + source.page + "页 · 图片";
+  modalBody.innerHTML = "";
+  const im = document.createElement("img");
+  im.className = "page-image-full";
+  im.src = image.url;
+  im.alt = (source.filename || "文档") + " 第" + source.page + "页 图片";
+  modalBody.appendChild(im);
+  if (image.width && image.height) {
+    modalBody.appendChild(el("div", "modal-loading", image.width + " × " + image.height));
+  }
+  modal.classList.remove("hidden");
 }
 
 async function openCitation(s) {
@@ -654,12 +755,14 @@ form.addEventListener("submit", async (e) => {
           userNote.classList.remove("hidden");
         }
       } else if (event === "sources") {
-        appendSources(assistant.sourcesEl, JSON.parse(raw));
+        assistant.sources = JSON.parse(raw);
+        appendSources(assistant.sourcesEl, assistant.sources);
         scrollBottom();
       } else if (event === "error") {
         throw new Error(JSON.parse(raw).detail || "服务端错误");
       } else if (event === "done") {
         statusEl.textContent = "完成";
+        renderAnswerImages(assistant, assistant.sources);
       } else {
         const j = JSON.parse(raw);
         if (j.delta) {

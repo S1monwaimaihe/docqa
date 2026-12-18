@@ -1,13 +1,18 @@
 """E2E 专用服务端：复用真实 FastAPI 应用，仅替换模型/检索/LLM 为确定性桩。"""
 
 import time
+from pathlib import Path
 
 import app as app_mod
 from conversation import ConversationStore
 from store import DocumentStore
-from tests.helpers import FakeEmbedModel
+from tests.helpers import FakeEmbedModel, make_pdf_with_image
 
 SEED_TEXT = "CT-001 手枪局 | Navi清A外-41\n原始笔记\n原站战术图 1 / 1"
+
+_UPLOAD_DIR = Path("data/uploads")
+_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+(_UPLOAD_DIR / "anubis.pdf").write_bytes(make_pdf_with_image("CT-001 seed", size=(320, 180)))
 
 
 class FakeRetriever:

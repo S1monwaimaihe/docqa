@@ -49,13 +49,13 @@ docker compose exec docqa uv run --no-sync python build_index.py
 uv run ruff check .             # 代码检查（E/F/I 规则）
 uv run mypy                     # 类型检查（11 个生产模块，check_untyped_defs）
 $env:QDRANT_TEST_URL="http://localhost:6333"; uv run pytest -q
-# 82 passed（含 1 个真实 Qdrant 集成测试）；未设置 QDRANT_TEST_URL 时为 81 passed, 1 skipped
+# 87 passed（含 1 个真实 Qdrant 集成测试）；未设置 QDRANT_TEST_URL 时为 86 passed, 1 skipped
 uv run pytest -q e2e --no-cov   # Playwright 前端 E2E（4 passed，需本机 Chrome；可用 E2E_BROWSER_CHANNEL 指定）
 uv run python eval.py           # 单轮评估集 45 题（37 正例 + 8 负例，跨 anubis / orion），写 data/eval_report.json
 uv run python eval.py --multiturn  # 多轮改写评估集 8 题，写 data/eval_multiturn_report.json
 ```
 
-持续集成：`.github/workflows/ci.yml` 在每次 push / PR 到 `main` 时启动 `qdrant/qdrant:v1.20.4` service，执行 `uv sync --frozen` → `uv run ruff check .` → `uv run mypy` → `uv run pytest -q --cov=. --cov-fail-under=80` → Playwright E2E `uv run pytest -q e2e --no-cov`（dummy `DEEPSEEK_API_KEY`、不调用真实模型；覆盖率门槛 80%，当前 90.4%）。
+持续集成：`.github/workflows/ci.yml` 在每次 push / PR 到 `main` 时启动 `qdrant/qdrant:v1.20.4` service，执行 `uv sync --frozen` → `uv run ruff check .` → `uv run mypy` → `uv run pytest -q --cov=. --cov-fail-under=80` → Playwright E2E `uv run pytest -q e2e --no-cov`（dummy `DEEPSEEK_API_KEY`、不调用真实模型；覆盖率门槛 80%，当前 90.3%）。
 
 **前端 E2E（`e2e/`）**：`tests/e2e/mock_app.py` 启动真实 FastAPI 应用（仅把 Retriever / LLM / 改写替换为确定性桩），Playwright 在真实 Chrome 中覆盖：首屏文档加载与引用弹层 `<mark>` 高亮、复制回答、多轮追问改写提示、历史会话回放与引用恢复、会话重命名/删除、上传进度与文档删除、停止生成及停止后继续提问。CI 若 runner 未自带 Chrome，会自动 `playwright install --with-deps chromium` 并切换浏览器。
 
@@ -102,6 +102,8 @@ docker compose run --rm docqa python -c "from huggingface_hub import snapshot_do
 | POST | `/documents` | multipart 上传 PDF（字段 `file`），同步解析/向量化入库；201 / 400 / 409（重复）/ 413（>50MB） |
 | DELETE | `/documents/{doc_id}` | 删除文档及 Qdrant 中全部向量与上传文件，204 |
 | GET | `/documents/{doc_id}/pages/{page}` | 返回整页原文 `{"doc_id","filename","page","text"}`，供引用高亮弹层使用；文档/页不存在返回 404 |
+| GET | `/documents/{doc_id}/pages/{page}/images` | 返回该页内嵌图片清单 `{"doc_id","page","images":[{"index","width","height","url"}]}`；无源 PDF/无图片时返回空列表，文档不存在 404 |
+| GET | `/documents/{doc_id}/pages/{page}/images/{index}` | 返回提取后的 JPEG 图片（缓存 `Cache-Control: public, max-age=3600`）；不存在 404 |
 | GET | `/sessions` | 历史会话列表，按最近更新倒序 |
 | POST | `/sessions` | 新建会话（201，返回 `id/title/created_at/updated_at`） |
 | GET | `/sessions/{id}/messages` | 返回 `{"session", "messages": [...]}`；消息含 `role/content/rewritten_query/doc_id/sources` |
@@ -117,11 +119,12 @@ docker compose run --rm docqa python -c "from huggingface_hub import snapshot_do
 - **相关度字段**：`score` 为最终排序分（未重排时 = `fusion_score` 即 RRF 融合分，开启重排时 = `rerank_score`），保证来源顺序与 `score` 单调一致；`vector_score` 为 Qdrant 向量余弦相似度（含编号 +0.5 加权）；前端来源 chip 显示“综合分”，悬停可见向量相似度。
 - **索引元数据与重建**：`embed_model / embed_dim / schema_version` 记录在 `registry.sqlite` 的 `index_meta` 表，启动时校验 Qdrant 集合维度与元数据；更换 embedding 模型/维度会直接报错并提示执行 `uv run python build_index.py --recreate`（清空当前 Qdrant 集合、文档注册表与元数据，**会话记录保留**，需重新入库文档）。
 - **写入一致性**：入库/删除若 Qdrant 或 SQLite 任一步失败，会回滚旧向量与注册表并记录异常；payload 索引创建失败记录 warning 不静默吞掉；服务退出时关闭 Qdrant 客户端与两个 SQLite 连接。
+- **引用页图片**：回答中的引用页若有内嵌图片（本战术库每个正文页 1 张原站截图），前端会在答案下方展示“相关图片（来自引用页）”缩略图，点击可放大查看；仅展示答案实际引用页码对应的来源页，不展示无关检索页。图片按需提取并缓存到 `data/images/{doc_id}/{page}/`（按源文件大小+mtime 校验失效），删除文档时同步清理；源 PDF 定位顺序为 `data/uploads/{doc_id}.pdf` → `data/{filename}`，源 PDF 缺失时接口返回空列表不报错（需保留/重新上传原 PDF 才能提取图片）。
 
 ## 可观测性与前端体验
 
 - **请求链路**：所有响应带 `X-Request-ID`（可传入透传，否则生成 12 位 ID）；访问日志记录 `rid / method / path / status / elapsed`；`/metrics` 按路由模板归一化动态路径（避免基数爆炸），`/health`、`/metrics` 自身不计入请求指标。
-- **前端交互**：流式生成支持**停止**（`AbortController`，被停止的回合不完整生成、服务端未完成时不落库）、助手回答**复制**、会话**重命名**、PDF 上传**进度百分比**；Markdown 支持粗体、行内代码、围栏代码块与 http/https 链接（先 HTML 转义再渲染，防 XSS）；首页返回 `Cache-Control: no-cache` 避免升级后旧页面缓存；上传标签支持键盘 Enter/Space，交互控件带 `aria-label` 与 `focus-visible` 样式。
+- **前端交互**：流式生成支持**停止**（`AbortController`，被停止的回合不完整生成、服务端未完成时不落库）、助手回答**复制**、会话**重命名**、PDF 上传**进度百分比**；回答完成后按引用页自动加载并展示**相关图片**缩略图（点击弹层放大）；Markdown 支持粗体、行内代码、围栏代码块与 http/https 链接（先 HTML 转义再渲染，防 XSS）；首页返回 `Cache-Control: no-cache` 避免升级后旧页面缓存；上传标签支持键盘 Enter/Space，交互控件带 `aria-label` 与 `focus-visible` 样式。
 - **容器日志**：`docker-compose.yml` 为两个服务配置 `json-file` 日志轮转（单文件 10MB × 3）。
 
 ## 架构
@@ -193,3 +196,4 @@ data/uploads/（上传 PDF）  data/registry.sqlite（文档注册表 + 会话/�
 - 2026-12-18 P2 体验/可观测性/质量门禁：新增 `metrics.py`、`GET /metrics`、`GET /ready`、`X-Request-ID` 与访问日志中间件、`PATCH /sessions/{id}` 重命名、首页 `no-cache`；前端新增停止生成（AbortController）、复制回答、会话重命名、上传进度、代码块/链接 Markdown、键盘可访问性与 focus 样式；评估关键词比较忽略空白/大小写；dev 依赖新增 `ruff`、`pytest-cov`，CI 增加 Qdrant service 容器 + ruff + 覆盖率门槛 80%（实测 90.4%）；新增真实 Qdrant 集成测试 `tests/test_qdrant_integration.py`；compose 日志轮转 10MB×3；测试 80 passed（未设 `QDRANT_TEST_URL` 时 79 passed / 1 skipped）
 - 2026-12-18 P2 续：前端 Playwright E2E 上线（`e2e/test_ui.py` 4 个场景 + `tests/e2e/mock_app.py` 真实 FastAPI 桩服务），接入 CI 独立步骤（无 Chrome 自动装 Chromium）；接入 mypy 类型检查（`pyproject.toml` 配置 11 个生产模块，`check_untyped_defs/no_implicit_optional/warn_unused_ignores`，修复 store/config/app 7 处类型问题后 `Success: no issues found`），并加入 CI lint 之后执行；`e2e` 默认不在 `tests/` testpaths 中，独立运行
 - 2026-12-18 评估稳健性巡查：全量检查 45 单轮 + 8 多轮关键词；`eval.py` 匹配改为 NFKC + 去空白/连字符/下划线/逗号，拒答短语扩充；13 道单轮 + 3 道多轮改为同义/拆分关键词容错；澄清 `q21` 歧义题面；`test_eval` 增至 5 个用例；单轮复跑 37/37 + 8/8（5.23s，prompt 707/completion 226），多轮 8/8（7.71s，prompt 856/completion 300）；测试 82 passed
+- 2026-12-18 回答附带引用页图片：新增 `images.py`（按页提取 PDF 内嵌图片：过滤 <64px 图标、按面积排序最多 6 张、转 JPEG 缓存 `data/images/{doc_id}/{page}/`、源文件 size+mtime 校验、删除文档清理）+ 两个图片接口；前端回答完成后按答案引用的页码加载来源页图片，展示缩略图与“相关图片（来自引用页）”，点击弹层放大（历史回放同样生效）；E2E 增加图片缩略图/放大校验；新增 `tests/test_images.py` 4 例 + API 图片接口测试，测试 87 passed（未设 `QDRANT_TEST_URL` 时 86 passed/1 skipped），覆盖率 90.3%；依赖新增 `pillow`

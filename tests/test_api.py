@@ -2,12 +2,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app as app_mod
+import images
 import rewrite
 from conversation import ConversationStore
+from ingest import ingest_pdf
 from llm import LLMError
 from rag import Retriever
 from store import DocumentStore
-from tests.helpers import FakeEmbedModel, make_pdf
+from tests.helpers import FakeEmbedModel, make_pdf, make_pdf_with_image
 
 
 class FakeRetriever:
@@ -165,7 +167,38 @@ def test_ask_stream_error_event(client, monkeypatch):
     assert "event: done" not in body
 
 
-def test_documents_upload_list_ask_delete(doc_client):
+def test_page_images_endpoints(doc_client, tmp_path, monkeypatch):
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    monkeypatch.setattr(images, "UPLOAD_DIR", uploads)
+    monkeypatch.setattr(images, "IMAGE_CACHE_DIR", tmp_path / "images")
+    data = make_pdf_with_image("CT-001 sample", size=(320, 180))
+    store = app_mod.retriever.store
+    ingest_pdf(data, "img.pdf", "imgdoc", store, FakeEmbedModel(), save_file=False)
+    (uploads / "imgdoc.pdf").write_bytes(data)
+    app_mod.retriever.refresh()
+
+    r = doc_client.get("/documents/imgdoc/pages/1/images")
+    assert r.status_code == 200
+    payload = r.json()
+    assert payload["doc_id"] == "imgdoc" and payload["page"] == 1
+    assert len(payload["images"]) == 1
+    meta = payload["images"][0]
+    assert meta["width"] == 320 and meta["height"] == 180
+    assert meta["url"] == "/documents/imgdoc/pages/1/images/0"
+
+    img = doc_client.get(meta["url"])
+    assert img.status_code == 200
+    assert img.headers["content-type"] == "image/jpeg"
+    assert img.content[:2] == b"\xff\xd8"
+    assert "max-age=3600" in img.headers.get("cache-control", "")
+
+    assert doc_client.get("/documents/imgdoc/pages/1/images/9").status_code == 404
+    assert doc_client.get("/documents/imgdoc/pages/2/images").json()["images"] == []
+    assert doc_client.get("/documents/no-such/pages/1/images").status_code == 404
+
+
+def test_documents_upload_list_ask_delete(doc_client, tmp_path, monkeypatch):
     assert doc_client.get("/documents").json() == {"documents": []}
     pdf = make_pdf("CT-001 Pistol Navi clear A")
     r = doc_client.post("/documents", files={"file": ("mini.pdf", pdf, "application/pdf")})
