@@ -1,39 +1,14 @@
 import hashlib
-import io
+import logging
 
 import numpy as np
 import pytest
-from pypdf import PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
+from constants import EMBED_DIM, EMBED_MODEL, INDEX_SCHEMA_VERSION
 from ingest import doc_id_from_bytes, extract_codes, ingest_pdf, parse_pdf
 from store import DocumentStore, DuplicateDocumentError
+from tests.helpers import FakeEmbedModel, make_pdf
 
-
-class FakeEmbedModel:
-    def encode(self, texts, normalize_embeddings=True, show_progress_bar=False):
-        return np.array([[1.0] + [0.0] * 511 for _ in texts], dtype=float)
-
-
-def make_pdf(text: str) -> bytes:
-    w = PdfWriter()
-    page = w.add_blank_page(width=300, height=200)
-    font = DictionaryObject(
-        {
-            NameObject("/Type"): NameObject("/Font"),
-            NameObject("/Subtype"): NameObject("/Type1"),
-            NameObject("/BaseFont"): NameObject("/Helvetica"),
-        }
-    )
-    page[NameObject("/Resources")] = DictionaryObject(
-        {NameObject("/Font"): DictionaryObject({NameObject("/F1"): w._add_object(font)})}
-    )
-    stream = DecodedStreamObject()
-    stream.set_data(f"BT /F1 12 Tf 20 100 Td ({text}) Tj ET".encode("ascii"))
-    page[NameObject("/Contents")] = w._add_object(stream)
-    buf = io.BytesIO()
-    w.write(buf)
-    return buf.getvalue()
 
 
 def make_store() -> DocumentStore:
@@ -105,3 +80,102 @@ def test_ingest_pdf_and_parse_pdf():
     assert store.find_by_sha(hashlib.sha256(data).hexdigest())["id"] == doc["id"]
     with pytest.raises(DuplicateDocumentError):
         ingest_pdf(data, "mini-copy.pdf", "other-doc", store, FakeEmbedModel(), save_file=False)
+
+
+def test_index_meta_mismatch_and_recreate():
+    store = make_store()
+    doc = {"id": "d1", "filename": "a.pdf", "sha256": "s1", "pages": 1, "chunks": 1, "created_at": "t1"}
+    store.upsert_document(doc, [{"page": 1, "text": "hello", "kind": "detail", "codes": []}], np.eye(512)[:1])
+
+    rows = {
+        r["key"]: r["value"]
+        for r in store._db.execute(
+            "SELECT key, value FROM index_meta WHERE collection = ?", ("test_chunks",)
+        ).fetchall()
+    }
+    assert rows == {
+        "embed_model": EMBED_MODEL,
+        "embed_dim": str(EMBED_DIM),
+        "schema_version": str(INDEX_SCHEMA_VERSION),
+    }
+
+    store._db.execute(
+        "UPDATE index_meta SET value = 'other-model' WHERE collection = ? AND key = 'embed_model'",
+        ("test_chunks",),
+    )
+    store._db.commit()
+    with pytest.raises(RuntimeError, match="索引元数据与当前配置不一致"):
+        store.ensure_collection()
+
+    store.recreate_collection()
+    assert store.list_documents() == []
+    assert store.scroll_chunks() == []
+    rows = {
+        r["key"]: r["value"]
+        for r in store._db.execute(
+            "SELECT key, value FROM index_meta WHERE collection = ?", ("test_chunks",)
+        ).fetchall()
+    }
+    assert rows["embed_model"] == EMBED_MODEL and rows["schema_version"] == str(INDEX_SCHEMA_VERSION)
+
+
+def test_index_meta_backfilled_when_missing():
+    store = make_store()
+    store._db.execute("DELETE FROM index_meta")
+    store._db.commit()
+    store.ensure_collection()
+    count = store._db.execute("SELECT COUNT(*) FROM index_meta WHERE collection = 'test_chunks'").fetchone()[0]
+    assert count == 3
+
+
+def test_upsert_rolls_back_old_points_on_qdrant_failure(monkeypatch):
+    store = make_store()
+    old_doc = {"id": "d1", "filename": "a.pdf", "sha256": "old-sha", "pages": 1, "chunks": 1, "created_at": "t1"}
+    store.upsert_document(old_doc, [{"page": 1, "text": "旧内容", "kind": "detail", "codes": []}], np.eye(512)[:1])
+
+    original_upsert = store.client.upsert
+    calls = []
+    failed = {"done": False}
+
+    def flaky_upsert(*args, **kwargs):
+        calls.append(1)
+        if not failed["done"]:
+            failed["done"] = True
+            raise RuntimeError("qdrant write failed")
+        return original_upsert(*args, **kwargs)
+
+    monkeypatch.setattr(store.client, "upsert", flaky_upsert)
+    new_doc = {**old_doc, "filename": "new.pdf", "sha256": "new-sha", "created_at": "t2"}
+    with pytest.raises(RuntimeError, match="qdrant write failed"):
+        store.upsert_document(
+            new_doc,
+            [{"page": 1, "text": "新内容", "kind": "detail", "codes": []}],
+            np.eye(512)[:1],
+        )
+
+    # 原始向量与注册表保持不变，且回滚确实重新 upsert 了旧点
+    chunks = store.scroll_chunks("d1")
+    assert len(chunks) == 1 and chunks[0]["text"] == "旧内容"
+    assert store.get_document("d1")["filename"] == "a.pdf"
+    assert store.find_by_sha("new-sha") is None
+    assert len(calls) >= 2
+
+
+def test_payload_index_failure_is_logged_not_swallowed(monkeypatch, caplog):
+    store = make_store()
+    store._is_remote = True
+
+    def boom(*args, **kwargs):
+        raise OSError("index unavailable")
+
+    monkeypatch.setattr(store.client, "create_payload_index", boom)
+    with caplog.at_level(logging.WARNING, logger="docqa.store"):
+        store._ensure_payload_indexes()
+    assert "创建 payload 索引失败" in caplog.text
+    assert "doc_id" in caplog.text and "page" in caplog.text
+
+
+def test_store_close_is_safe_to_call_twice():
+    store = make_store()
+    store.close()
+    store.close()

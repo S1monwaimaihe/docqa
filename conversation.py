@@ -176,3 +176,10 @@ class ConversationStore:
     def recent_history(self, session_id: str, max_messages: int = 6) -> list[dict]:
         messages = self.list_messages(session_id, limit=max_messages)
         return [{"role": m["role"], "content": m["content"]} for m in messages]
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._db.close()
+            except sqlite3.Error:
+                pass

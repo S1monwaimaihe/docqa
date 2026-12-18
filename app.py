@@ -31,7 +31,20 @@ async def lifespan(app: FastAPI):
     global retriever, conversations
     retriever = Retriever()
     conversations = ConversationStore()
-    yield
+    try:
+        yield
+    finally:
+        close_retriever = getattr(retriever, "close", None)
+        if callable(close_retriever):
+            try:
+                close_retriever()
+            except Exception:
+                logger.exception("关闭检索存储失败")
+        if conversations is not None:
+            try:
+                conversations.close()
+            except Exception:
+                logger.exception("关闭会话库失败")
 
 
 app = FastAPI(title="docqa", lifespan=lifespan)
@@ -54,6 +67,9 @@ class AskRequest(BaseModel):
 class Source(BaseModel):
     page: int
     score: float
+    vector_score: float = 0.0
+    fusion_score: float = 0.0
+    rerank_score: float | None = None
     doc_id: str = ""
     filename: str = ""
     excerpt: str = ""
@@ -117,6 +133,9 @@ def _source_dict(h: dict) -> dict:
     return {
         "page": h["page"],
         "score": h["score"],
+        "vector_score": h.get("vector_score", 0.0),
+        "fusion_score": h.get("fusion_score", 0.0),
+        "rerank_score": h.get("rerank_score"),
         "doc_id": h.get("doc_id", ""),
         "filename": h.get("filename", ""),
         "excerpt": h.get("excerpt", ""),
@@ -259,13 +278,19 @@ def delete_session(session_id: str) -> Response:
     return Response(status_code=204)
 
 
-@app.post("/ask", response_model=AskResponse)
-def ask(req: AskRequest) -> AskResponse:
+def _prepare_ask(req: AskRequest) -> tuple[str, list[dict]]:
+    """两套问答接口共用：会话历史 → 查询改写 → 文档检索。"""
     rt = _require_retriever()
     _check_doc_exists(req.doc_id)
     history = _session_history(req.session_id)
     rewritten = rewrite_question(req.question, history) if history else req.question
     hits = rt.search(rewritten, doc_id=req.doc_id)
+    return rewritten, hits
+
+
+@app.post("/ask", response_model=AskResponse)
+def ask(req: AskRequest) -> AskResponse:
+    rewritten, hits = _prepare_ask(req)
     try:
         answer = chat(build_prompt(rewritten, hits))
     except LLMError as exc:
@@ -294,11 +319,7 @@ def ask(req: AskRequest) -> AskResponse:
 
 @app.post("/ask/stream")
 def ask_stream(req: AskRequest) -> StreamingResponse:
-    rt = _require_retriever()
-    _check_doc_exists(req.doc_id)
-    history = _session_history(req.session_id)
-    rewritten = rewrite_question(req.question, history) if history else req.question
-    hits = rt.search(rewritten, doc_id=req.doc_id)
+    rewritten, hits = _prepare_ask(req)
     prompt = build_prompt(rewritten, hits)
 
     def event_generator():

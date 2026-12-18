@@ -10,14 +10,12 @@ from huggingface_hub import try_to_load_from_cache
 from sentence_transformers import CrossEncoder, SentenceTransformer
 
 from config import settings
+from constants import EMBED_MODEL, ID_RE, RERANK_MODEL
 from store import DocumentStore
 
-EMBED_MODEL = "BAAI/bge-small-zh-v1.5"
-RERANK_MODEL = "BAAI/bge-reranker-base"
 TOP_K = 4
 DENSE_TOP_N = 20
 RERANK_TOP_N = 15
-ID_RE = re.compile(r"(?:CT|T)-\d{3}")
 ID_BOOST = 0.5
 logger = logging.getLogger("docqa.rag")
 # 问题里出现这些词时允许检索目录/封面等导航页，否则过滤掉 toc 避免目录页稀释结果
@@ -78,6 +76,11 @@ class Retriever:
     def _guard(self):
         lock = getattr(self, "_state_lock", None)
         return lock if lock is not None else nullcontext()
+
+    def close(self) -> None:
+        close = getattr(self.store, "close", None)
+        if callable(close):
+            close()
 
     def refresh(self) -> None:
         """从向量库重新加载块列表并重建 BM25 索引（上传/删除文档后调用）。"""
@@ -215,14 +218,25 @@ class Retriever:
             fused[cid] = score
         order = sorted(fused, key=lambda cid: (-fused[cid], -dense_scores.get(cid, -1e9)))
 
-        def make_hit(cid: str, score: float) -> dict:
+        def make_hit(
+            cid: str,
+            *,
+            vector_score: float,
+            fusion_score: float,
+            rerank_score: float | None = None,
+        ) -> dict:
             c = meta(cid)
             text = c.get("text", "")
             ex_start, ex_end = select_excerpt(question, text)
+            final_score = fusion_score if rerank_score is None else rerank_score
             return {
                 "page": c.get("page", 0),
                 "text": text,
-                "score": round(float(score), 4),
+                # score 始终为最终排序分：未重排时为 RRF 融合分，启用重排时为重排分
+                "score": round(float(final_score), 6),
+                "vector_score": round(float(vector_score), 6),
+                "fusion_score": round(float(fusion_score), 6),
+                "rerank_score": round(float(rerank_score), 6) if rerank_score is not None else None,
                 "doc_id": c.get("doc_id", ""),
                 "filename": c.get("filename", ""),
                 "excerpt": text[ex_start:ex_end],
@@ -238,9 +252,20 @@ class Retriever:
             pairs = [(question, meta(cid).get("text", "")) for cid in shortlist]
             raw_scores = reranker.predict(pairs)
             ranked = sorted(zip(shortlist, (float(s) for s in raw_scores)), key=lambda x: -x[1])[: self.top_k]
-            return [make_hit(cid, score) for cid, score in ranked]
+            return [
+                make_hit(
+                    cid,
+                    vector_score=dense_scores.get(cid, 0.0),
+                    fusion_score=fused.get(cid, 0.0),
+                    rerank_score=score,
+                )
+                for cid, score in ranked
+            ]
 
-        return [make_hit(cid, dense_scores.get(cid, 0.0)) for cid in order[: self.top_k]]
+        return [
+            make_hit(cid, vector_score=dense_scores.get(cid, 0.0), fusion_score=fused.get(cid, 0.0))
+            for cid in order[: self.top_k]
+        ]
 
 
 def select_excerpt(question: str, text: str, max_len: int = EXCERPT_MAX) -> tuple[int, int]:

@@ -1,3 +1,4 @@
+import logging
 import sqlite3
 import threading
 import time
@@ -5,12 +6,27 @@ import uuid
 from pathlib import Path
 
 from qdrant_client import QdrantClient, models
+from qdrant_client.models import (
+    FieldCondition,
+    Filter,
+    MatchAny,
+    MatchValue,
+    PayloadSchemaType,
+    PointStruct,
+    VectorParams,
+)
 
 from config import settings
-from qdrant_client.models import FieldCondition, Filter, MatchAny, MatchValue, PayloadSchemaType, PointStruct, VectorParams
+from constants import EMBED_DIM, EMBED_MODEL, INDEX_SCHEMA_VERSION
 
-EMBED_DIM = 512
+logger = logging.getLogger("docqa.store")
 DEFAULT_COLLECTION = "docqa_chunks"
+PAYLOAD_INDEXES = (
+    ("doc_id", PayloadSchemaType.KEYWORD),
+    ("kind", PayloadSchemaType.KEYWORD),
+    ("codes", PayloadSchemaType.KEYWORD),
+    ("page", PayloadSchemaType.INTEGER),
+)
 
 
 class DuplicateDocumentError(Exception):
@@ -24,7 +40,7 @@ def point_id_for(doc_id: str, page: int) -> str:
 
 
 class DocumentStore:
-    """Qdrant 向量存储 + SQLite 文档注册表。"""
+    """Qdrant 向量存储 + SQLite 文档注册表 / 索引元数据。"""
 
     def __init__(
         self,
@@ -32,6 +48,7 @@ class DocumentStore:
         collection: str | None = None,
         client: QdrantClient | None = None,
         registry_path: str | None = None,
+        verify_index: bool = True,
     ) -> None:
         self.url = url or settings.qdrant_url
         self.collection = collection or settings.qdrant_collection
@@ -74,10 +91,87 @@ class DocumentStore:
                     created_at TEXT NOT NULL
                 )"""
             )
+            self._db.execute(
+                """CREATE TABLE IF NOT EXISTS index_meta (
+                    collection TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY (collection, key)
+                )"""
+            )
             self._db.commit()
-        self.ensure_collection()
+        self.ensure_collection(verify_index=verify_index)
 
-    def ensure_collection(self) -> None:
+    # ---------- 集合 / 元数据 ----------
+    def _collection_vector_size(self) -> int | None:
+        try:
+            info = self.client.get_collection(self.collection)
+            vectors = info.config.params.vectors
+            if hasattr(vectors, "size"):
+                return int(vectors.size)
+            if isinstance(vectors, dict) and vectors:
+                first = next(iter(vectors.values()))
+                size = getattr(first, "size", None)
+                return int(size) if size is not None else None
+        except Exception as exc:
+            logger.warning("读取 Qdrant 集合信息失败 collection=%s: %s", self.collection, exc)
+        return None
+
+    def _ensure_payload_indexes(self) -> None:
+        if not self._is_remote:
+            return
+        for field, schema in PAYLOAD_INDEXES:
+            try:
+                self.client.create_payload_index(
+                    collection_name=self.collection,
+                    field_name=field,
+                    field_schema=schema,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "创建 payload 索引失败 collection=%s field=%s: %s",
+                    self.collection,
+                    field,
+                    exc,
+                )
+
+    def _expected_meta(self) -> dict[str, str]:
+        return {
+            "embed_model": EMBED_MODEL,
+            "embed_dim": str(EMBED_DIM),
+            "schema_version": str(INDEX_SCHEMA_VERSION),
+        }
+
+    def _ensure_index_meta(self) -> None:
+        expected = self._expected_meta()
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT key, value FROM index_meta WHERE collection = ?",
+                (self.collection,),
+            ).fetchall()
+            existing = {r["key"]: r["value"] for r in rows}
+            if not existing:
+                self._db.executemany(
+                    "INSERT OR REPLACE INTO index_meta(collection, key, value) VALUES (?,?,?)",
+                    [(self.collection, k, v) for k, v in expected.items()],
+                )
+                self._db.commit()
+                return
+            mismatches = [
+                f"{k}: 索引={existing.get(k)!r} / 当前={v!r}"
+                for k, v in expected.items()
+                if existing.get(k) != v
+            ]
+            if mismatches:
+                msg = (
+                    f"索引元数据与当前配置不一致（collection={self.collection}）："
+                    + "；".join(mismatches)
+                    + "。请运行 `uv run python build_index.py --recreate` 后重新入库文档"
+                )
+                logger.error(msg)
+                raise RuntimeError(msg)
+
+    def ensure_collection(self, verify_index: bool = True) -> None:
         if self._is_remote:
             for attempt in range(20):
                 try:
@@ -92,25 +186,29 @@ class DocumentStore:
                 self.collection,
                 vectors_config=VectorParams(size=EMBED_DIM, distance=models.Distance.COSINE),
             )
-        if not self._is_remote:
-            return
-        for field in ("doc_id", "kind", "codes"):
-            try:
-                self.client.create_payload_index(
-                    collection_name=self.collection,
-                    field_name=field,
-                    field_schema=PayloadSchemaType.KEYWORD,
+        if verify_index:
+            size = self._collection_vector_size()
+            if size is not None and size != EMBED_DIM:
+                msg = (
+                    f"Qdrant 集合 {self.collection} 向量维度为 {size}，"
+                    f"当前模型 {EMBED_MODEL} 需要 {EMBED_DIM}；"
+                    "请运行 `uv run python build_index.py --recreate` 后重建索引"
                 )
-            except Exception:
-                pass
-        try:
-            self.client.create_payload_index(
-                collection_name=self.collection,
-                field_name="page",
-                field_schema=PayloadSchemaType.INTEGER,
-            )
-        except Exception:
-            pass
+                logger.error(msg)
+                raise RuntimeError(msg)
+        self._ensure_payload_indexes()
+        if verify_index:
+            self._ensure_index_meta()
+
+    def recreate_collection(self) -> None:
+        """删除当前集合、文档注册表与索引元数据（会话表保留），用于换模型/重建索引。"""
+        with self._lock:
+            if self.client.collection_exists(self.collection):
+                self.client.delete_collection(self.collection)
+            self._db.execute("DELETE FROM index_meta WHERE collection = ?", (self.collection,))
+            self._db.execute("DELETE FROM documents")
+            self._db.commit()
+        self.ensure_collection(verify_index=True)
 
     # ---------- 文档注册表 ----------
     @staticmethod
@@ -138,7 +236,50 @@ class DocumentStore:
             row = self._db.execute("SELECT * FROM documents WHERE sha256 = ?", (sha256,)).fetchone()
         return self._doc(row) if row else None
 
-    # ---------- 向量写入 / 删除 ----------
+    # ---------- 向量写入 / 删除（失败时回滚旧点） ----------
+    def _doc_filter(self, doc_id: str) -> Filter:
+        return Filter(must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_id))])
+
+    def _fetch_document_points(self, doc_id: str) -> list[PointStruct]:
+        points: list[PointStruct] = []
+        offset = None
+        while True:
+            records, offset = self.client.scroll(
+                collection_name=self.collection,
+                scroll_filter=self._doc_filter(doc_id),
+                limit=256,
+                offset=offset,
+                with_payload=True,
+                with_vectors=True,
+            )
+            for rec in records:
+                vector = rec.vector
+                if vector is None:
+                    continue
+                points.append(PointStruct(id=rec.id, vector=vector, payload=rec.payload or {}))
+            if offset is None:
+                break
+        return points
+
+    def _delete_doc_points(self, doc_id: str) -> None:
+        self.client.delete(
+            wait=True,
+            collection_name=self.collection,
+            points_selector=models.FilterSelector(filter=self._doc_filter(doc_id)),
+        )
+
+    def _restore_points(self, doc_id: str, old_points: list[PointStruct]) -> None:
+        try:
+            self._delete_doc_points(doc_id)
+            for i in range(0, len(old_points), 64):
+                self.client.upsert(
+                    collection_name=self.collection,
+                    points=old_points[i : i + 64],
+                    wait=True,
+                )
+        except Exception:
+            logger.exception("回滚文档旧向量失败 doc_id=%s", doc_id)
+
     def upsert_document(self, doc: dict, chunks: list[dict], vectors) -> dict:
         doc_id = doc["id"]
         sha = doc["sha256"]
@@ -146,13 +287,7 @@ class DocumentStore:
             other = self.find_by_sha(sha)
             if other and other["id"] != doc_id:
                 raise DuplicateDocumentError(other["id"])
-            self.client.delete(
-                wait=True,
-                collection_name=self.collection,
-                points_selector=models.FilterSelector(
-                    filter=Filter(must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_id))])
-                ),
-            )
+            old_points = self._fetch_document_points(doc_id)
             points = []
             for chunk, vector in zip(chunks, vectors):
                 payload = {
@@ -170,13 +305,28 @@ class DocumentStore:
                         payload=payload,
                     )
                 )
-            for i in range(0, len(points), 64):
-                self.client.upsert(collection_name=self.collection, points=points[i : i + 64], wait=True)
-            self._db.execute(
-                "INSERT OR REPLACE INTO documents(id, filename, sha256, pages, chunks, created_at) VALUES (?,?,?,?,?,?)",
-                (doc_id, doc["filename"], sha, doc["pages"], doc["chunks"], doc["created_at"]),
-            )
-            self._db.commit()
+            try:
+                self._delete_doc_points(doc_id)
+                for i in range(0, len(points), 64):
+                    self.client.upsert(collection_name=self.collection, points=points[i : i + 64], wait=True)
+            except Exception:
+                logger.exception("写入 Qdrant 失败，回滚旧向量 doc_id=%s", doc_id)
+                self._restore_points(doc_id, old_points)
+                raise
+            try:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO documents(id, filename, sha256, pages, chunks, created_at) VALUES (?,?,?,?,?,?)",
+                    (doc_id, doc["filename"], sha, doc["pages"], doc["chunks"], doc["created_at"]),
+                )
+                self._db.commit()
+            except Exception:
+                logger.exception("写入文档注册表失败，回滚向量 doc_id=%s", doc_id)
+                try:
+                    self._db.rollback()
+                except sqlite3.Error:
+                    pass
+                self._restore_points(doc_id, old_points)
+                raise
         return self.get_document(doc_id)
 
     def delete_document(self, doc_id: str) -> bool:
@@ -184,22 +334,37 @@ class DocumentStore:
             existing = self.get_document(doc_id)
             if not existing:
                 return False
-            self.client.delete(
-                wait=True,
-                collection_name=self.collection,
-                points_selector=models.FilterSelector(
-                    filter=Filter(must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_id))])
-                ),
-            )
-            self._db.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
-            self._db.commit()
+            old_points = self._fetch_document_points(doc_id)
+            self._delete_doc_points(doc_id)
+            try:
+                self._db.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+                self._db.commit()
+            except Exception:
+                logger.exception("删除文档注册表失败，回滚向量 doc_id=%s", doc_id)
+                try:
+                    self._db.rollback()
+                except sqlite3.Error:
+                    pass
+                self._restore_points(doc_id, old_points)
+                raise
         return True
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._db.close()
+            except Exception:
+                logger.debug("关闭 SQLite 失败", exc_info=True)
+        try:
+            close = getattr(self.client, "close", None)
+            if callable(close):
+                close()
+        except Exception:
+            logger.debug("关闭 Qdrant 客户端失败", exc_info=True)
 
     # ---------- 读取 / 检索 ----------
     def scroll_chunks(self, doc_id: str | None = None) -> list[dict]:
-        flt = None
-        if doc_id:
-            flt = Filter(must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_id))])
+        flt = self._doc_filter(doc_id) if doc_id else None
         chunks: list[dict] = []
         offset = None
         while True:

@@ -116,7 +116,12 @@ def test_search_returns_top_k_sorted_by_score():
     r = make_retriever(hits, top_k=2)
     got = r.search("任意问题")
     assert [h["page"] for h in got] == [2, 201]
-    assert got[0]["score"] == pytest.approx(1.0)
+    # score 为最终排序分（无重排时是 RRF 融合分），向量相似度单独返回
+    assert got[0]["score"] == pytest.approx(0.6 / 61, abs=1e-4)
+    assert got[0]["fusion_score"] == pytest.approx(got[0]["score"])
+    assert got[0]["vector_score"] == pytest.approx(1.0)
+    assert got[0]["rerank_score"] is None
+    assert got[0]["score"] >= got[1]["score"]
     assert len(got) == 2
 
 
@@ -247,3 +252,6 @@ def test_search_reranker_reorders_candidates():
     got = r.search("任意问题")
     assert [h["page"] for h in got] == [4, 3]
     assert got[0]["score"] == pytest.approx(9.5)
+    assert got[0]["rerank_score"] == pytest.approx(9.5)
+    assert got[0]["fusion_score"] > 0
+    assert got[0]["vector_score"] == pytest.approx(0.1)

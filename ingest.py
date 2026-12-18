@@ -1,15 +1,13 @@
 import hashlib
 import io
-import re
 from datetime import datetime, timezone
 from pathlib import Path
 
 from pypdf import PdfReader
 
+from constants import ID_RE
 from store import DocumentStore, DuplicateDocumentError
 
-EMBED_MODEL = "BAAI/bge-small-zh-v1.5"
-ID_RE = re.compile(r"(?:CT|T)-\d{3}")
 UPLOAD_DIR = Path("data/uploads")
 
 

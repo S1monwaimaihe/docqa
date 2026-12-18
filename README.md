@@ -46,7 +46,7 @@ docker compose exec docqa uv run --no-sync python build_index.py
 ### 测试与评估
 
 ```powershell
-uv run pytest -q                # 65 passed：test_rag 15 / test_store 3 / test_conversation 3 / test_rewrite 7 / test_llm 14 / test_api 19 / test_config 2 / test_eval 2
+uv run pytest -q                # 71 passed：test_rag 15 / test_store 8 / test_conversation 3 / test_rewrite 7 / test_llm 14 / test_api 20 / test_config 2 / test_eval 2
 uv run python eval.py           # 单轮评估集 45 题（37 正例 + 8 负例，跨 anubis / orion），写 data/eval_report.json
 uv run python eval.py --multiturn  # 多轮改写评估集 8 题，写 data/eval_multiturn_report.json
 ```
@@ -74,7 +74,13 @@ uv run python eval.py --multiturn  # 多轮改写评估集 8 题，写 data/eval
 
 检索离线对比（32 个正例，按目标页是否在 top-k）：纯向量 `hit@1 0.969 / hit@4 1.000 / MRR 0.984`；向量 + BM25 RRF `hit@1 0.969 / hit@4 1.000 / MRR 0.984`。混合检索在字面查询上把正确页从第 2 提到第 1（如「从B黑屋门口柱子跳投B外火的是哪个条目」→ 第 29 页），但在目录类问题上可能让封面页挤到第一，整体 top-4 召回不变，作为字面兜底保留。
 
-重排序实验（A3）：接入 `BAAI/bge-reranker-base`（粗召回 top-15 → 精排 top-4）；纯重排在同一评估集上 `hit@1 0.969→0.844`、`MRR 0.984→0.917`，CPU 每次检索额外约 1.4s，因此**默认关闭**（`USE_RERANKER=0`），代码与单测保留可选开关（`USE_RERANKER=1` 开启，需本地已有该模型缓存）。
+重排序实验（A3）：接入 `BAAI/bge-reranker-base`（粗召回 top-15 → 精排 top-4）；纯重排在同一评估集上 `hit@1 0.969→0.844`、`MRR 0.984→0.917`，CPU 每次检索额外约 1.4s，因此**默认关闭**（`USE_RERANKER=0`），代码与单测保留可选开关（`USE_RERANKER=1` 开启，需本地已有该模型缓存）。Docker 下如需开启，先把模型缓存到 `docqa-models` 卷：
+
+```powershell
+docker compose run --rm docqa python -c "from huggingface_hub import snapshot_download; snapshot_download('BAAI/bge-reranker-base', allow_patterns=['config.json','tokenizer.json','tokenizer_config.json','special_tokens_map.json','sentencepiece.bpe.model','model.safetensors'])"
+```
+
+之后在 `.env` 设置 `USE_RERANKER=1` 并 `docker compose up -d`（未缓存成功时仍会自动降级为纯混合检索并记录 warning）。
 
 ## API
 
@@ -90,13 +96,16 @@ uv run python eval.py --multiturn  # 多轮改写评估集 8 题，写 data/eval
 | POST | `/sessions` | 新建会话（201，返回 `id/title/created_at/updated_at`） |
 | GET | `/sessions/{id}/messages` | 返回 `{"session", "messages": [...]}`；消息含 `role/content/rewritten_query/doc_id/sources` |
 | DELETE | `/sessions/{id}` | 删除会话及消息（204） |
-| POST | `/ask` | `{"question": "...", "doc_id": null, "session_id": null}` → `{"answer", "sources", "session_id", "rewritten_query"}`；`sources` 含 `page/score/doc_id/filename/excerpt/excerpt_start/excerpt_end` |
+| POST | `/ask` | `{"question": "...", "doc_id": null, "session_id": null}` → `{"answer", "sources", "session_id", "rewritten_query"}`；`sources` 含 `page/score/vector_score/fusion_score/rerank_score/doc_id/filename/excerpt/excerpt_start/excerpt_end` |
 | POST | `/ask/stream` | SSE 流式：有 `session_id` 时先 `event: query`（含 `rewritten_query`）→ `event: sources` → 多次 `data: {"delta": "..."}` → `event: done` |
 
 - `doc_id` 可选：不传 = 检索全部文档；传入不存在文档返回 404。
 - `session_id` 可选：不传保持无状态单轮；传入时第一轮不调用改写，后续轮取最近 3 轮（6 条消息）用 LLM 改写为独立问题，改写失败/超长自动回退原问题（`USE_QUERY_REWRITE=0` 可关闭）。
 - 多轮只把「改写后的问题 + top-4 检索块」送入最终回答 Prompt，不拼接历史对话，token 不随轮次膨胀。
 - 上传文档 ID 取文件内容 sha256 前 10 位（同内容重复上传返回 409）。
+- **相关度字段**：`score` 为最终排序分（未重排时 = `fusion_score` 即 RRF 融合分，开启重排时 = `rerank_score`），保证来源顺序与 `score` 单调一致；`vector_score` 为 Qdrant 向量余弦相似度（含编号 +0.5 加权）；前端来源 chip 显示“综合分”，悬停可见向量相似度。
+- **索引元数据与重建**：`embed_model / embed_dim / schema_version` 记录在 `registry.sqlite` 的 `index_meta` 表，启动时校验 Qdrant 集合维度与元数据；更换 embedding 模型/维度会直接报错并提示执行 `uv run python build_index.py --recreate`（清空当前 Qdrant 集合、文档注册表与元数据，**会话记录保留**，需重新入库文档）。
+- **写入一致性**：入库/删除若 Qdrant 或 SQLite 任一步失败，会回滚旧向量与注册表并记录异常；payload 索引创建失败记录 warning 不静默吞掉；服务退出时关闭 Qdrant 客户端与两个 SQLite 连接。
 
 ## 架构
 
@@ -114,7 +123,7 @@ app.py（FastAPI）
         │                    + select_excerpt（按问题选原文摘录与字符偏移）
         ├── store.py         DocumentStore：Qdrant（docqa_chunks，512 维 Cosine）+ SQLite 注册表
         └── llm.py           chat / chat_stream → DeepSeek（超时重试、LLMError、日志）
-config.py（pydantic-settings ← .env）   log.py（统一日志格式与降噪）
+config.py（pydantic-settings ← .env）   constants.py（模型/维度/ID/索引版本）   log.py（统一日志格式与降噪）
 data/uploads/（上传 PDF）  data/registry.sqlite（文档注册表 + 会话/消息表）  qdrant-data 卷（向量与 payload）
 ```
 
@@ -163,3 +172,4 @@ data/uploads/（上传 PDF）  data/registry.sqlite（文档注册表 + 会话/�
 - 2026-12-17 A4 多文档与 Qdrant：新增 `store.py`（Qdrant v1.20.4 + SQLite 注册表）、`ingest.py`；`build_index.py` 改为通用入库 CLI（`--pdf/--doc-id`）；`rag.py` 改查 Qdrant 并支持 `doc_id` 过滤；`app.py` 新增 `/documents` 上传/列表/删除接口与 `/ask` 的 `doc_id`；网页端支持选择/上传/删除文档与文件名级引用；`docker-compose.yml` 新增 `qdrant` 服务；测试 31 passed；评估集扩到 45 题（37 正例 + 8 负例，含 `fixtures/orion.pdf` 多文档与跨文档负例）全过；Docker 镜像 2.18 GB 重建并端到端验证
 - 2026-12-18 C 多轮对话与引用验证：新增 `conversation.py`（SQLite sessions/messages）、`rewrite.py`（最近 3 轮改写 + 失败/空/超长回退 + `USE_QUERY_REWRITE` 开关）；`rag.py` 新增 `select_excerpt`（命中行 + 向后扩展上下文 ≤180 字、字符偏移）；`store.py` 新增 `get_page`（Qdrant 按 `doc_id+page` 取原文）；`app.py` 新增 `/sessions` CRUD、`/documents/{id}/pages/{page}`、`/ask`/SSE `session_id` 与 `rewritten_query`/`query` 事件，成功后落库消息（流式仅在完成时写）；`static/index.html` 升级聊天式多轮界面、会话下拉/新对话/删除、安全 Markdown、引用 chip 弹层原文 `<mark>` 高亮、历史回放；测试 53 passed（含真实调用 `rewrite_question -> rewrite.chat` 的集成测试：首轮不调用、追问调用并清洗、`LLMError` 回退、流式 query 事件与检索用改写问题）；新增 `eval_multiturn.json` 8 题（`eval.py --multiturn`）8/8 通过（含改写调用平均延迟 2.73s/tokens prompt 795+completion 292），单轮 45 题维持 37/37 + 8/8
 - 2026-12-18 P0 加固：配置收口到 `config.Settings`（`.env` 对 Qdrant/registry/改写/重排开关全部生效）；`llm.py` 流式网络/JSON/缺字段异常统一转 `LLMError`、`app.py` 未预期异常也发安全 `error` 事件；`Retriever` 增加 `RLock`/原子刷新并补并发失败保护测试；`build_prompt` 加提示注入防护声明、上传加 `%PDF-` 魔数校验；Qdrant 端口改为仅绑定 `127.0.0.1:6333`；`eval.py` 结束自动清理 `orion` 夹具、单题异常记 `ERROR` 不中断并移除 token 统计 handler；清理 `ask.py/qa.py/rag_qa.py/probe_pdf.py` 与遗留 `data/index.json`/`embeddings.npy`；测试 65 passed；单轮 45 题 37/37 + 8/8、多轮 8 题 8/8（errors 0），评估后文档库仅保留原有 2 个文档
+- 2026-12-18 P1 工程加固：新增 `constants.py` 收敛 `EMBED_MODEL/EMBED_DIM/RERANK_MODEL/INDEX_SCHEMA_VERSION/ID_RE`；`store.py` 增加 `index_meta` 元数据/维度校验与 `--recreate`、写入/删除失败回滚旧向量、payload 索引失败记录 warning、`close()`；`rag.py` 拆分最终排序分与 `vector_score/fusion_score/rerank_score`，`app.py` 抽取共用 `_prepare_ask` 并在 lifespan 关闭资源；前端引用高亮优先后端偏移校验再回退 `indexOf`、chip 显示综合分；测试抽出 `tests/helpers.py` 并新增存储元数据/回滚/索引告警/lifecycle 测试，共 71 passed；README 补充 Docker 开启 reranker 缓存命令

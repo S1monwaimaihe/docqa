@@ -357,3 +357,24 @@ curl http://localhost:8000/health
 - `uv run python eval.py --multiturn` → 多轮 8 题 **8/8**（errors 0；8 题触发改写；prompt 838 / completion 260；延迟 6.20s，受网络波动影响）
 - 评估结束后 `/documents` 仅保留原有 `anubis`、`mirage` 两个文档，夹具自动清理生效
 - Docker 镜像重建并启动：`docqa` healthy，`docqa-qdrant` 仅绑定 `127.0.0.1:6333`，`/health` → `{"status":"ok","chunks":441}`
+
+---
+
+## 11. P1 工程加固（2026-12-18 继续）
+
+| 项 | 修改 |
+|---|---|
+| 常量与模型版本 | 新增 `constants.py`：`EMBED_MODEL / EMBED_DIM / RERANK_MODEL / INDEX_SCHEMA_VERSION / ID_RE`；`ingest.py`/`rag.py`/`store.py`/`build_index.py` 共用，消除重复定义 |
+| 索引元数据与迁移 | `registry.sqlite` 新增 `index_meta(collection,key,value)` 记录 `embed_model/embed_dim/schema_version`；启动校验 Qdrant 集合向量维度与元数据，不一致给出重建指令；旧库自动补写元数据；`build_index.py --recreate` 清空集合/文档注册表/元数据（会话保留）后重建 |
+| 存储一致性 | `upsert_document` / `delete_document` 执行前拉取旧点，Qdrant 写入或 SQLite 写入失败时回滚旧点与事务并记录异常；payload 索引失败不再 `pass`，改为 warning 日志；`DocumentStore.close()`、`ConversationStore.close()`、`Retriever.close()` 与 lifespan 关闭资源 |
+| 存储/检索字段语义 | hit 返回 `score`（最终排序分：RRF 融合分或重排分）、`vector_score`（向量余弦+编号加权）、`fusion_score`、`rerank_score`；API `Source` 与前端来源 chip 同步（显示“综合分”，悬停显示向量相似度） |
+| 引用高亮细节 | 前端优先校验并使用后端偏移 `excerpt_start/excerpt_end`，无效时才回退 `indexOf(excerpt)`，避免重复文本高亮错位及 UTF-16/码点差异 |
+| 生命周期/编排 | `app.py` 抽取 `_prepare_ask()` 供 `/ask` 与 `/ask/stream` 共用；lifespan 退出关闭检索存储与会话库 |
+| 测试去重 | 新增 `tests/__init__.py`、`tests/helpers.py`，共用 `make_pdf()/FakeEmbedModel`；新增元数据不一致/补写、Qdrant 失败回滚、payload 索引告警、close 幂等、lifespan 关闭、分数字段断言，测试 **71 passed**（rag 15 / store 8 / conversation 3 / rewrite 7 / llm 14 / api 20 / config 2 / eval 2） |
+| 重排序说明 | README 补充 Docker 下缓存 `bge-reranker-base` 到 `docqa-models` 卷的命令及 `USE_RERANKER=1` 开启方式（仍默认关闭） |
+
+**验证**：
+
+- `uv run pytest -q` → **71 passed**
+- `Dockerfile` 增加 `COPY constants.py`；重建并启动 Docker 栈后校验 `docqa` healthy、原有 `anubis`（201 块）+ `mirage`（240 块）文档保留、`/health` → `chunks: 441`、旧库自动写入 `index_meta` 正常
+- 检索排序/改写/回答 Prompt 未改变，单轮 45 题（37/37 + 8/8）与多轮 8 题（8/8）基线仍适用；来源 `score` 语义由“向量相似度”调整为“最终排序分”，并保留 `vector_score` 等分字段

@@ -1,10 +1,5 @@
-import io
-
-import numpy as np
 import pytest
 from fastapi.testclient import TestClient
-from pypdf import PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 import app as app_mod
 import rewrite
@@ -12,6 +7,7 @@ from conversation import ConversationStore
 from llm import LLMError
 from rag import Retriever
 from store import DocumentStore
+from tests.helpers import FakeEmbedModel, make_pdf
 
 
 class FakeRetriever:
@@ -27,32 +23,6 @@ class FakeRetriever:
             {"page": 200, "text": "T-081 续", "score": 0.8041, "doc_id": "anubis", "filename": "anubis.pdf",
              "excerpt": "T-081 续", "excerpt_start": 0, "excerpt_end": 6},
         ]
-
-
-class FakeEmbedModel:
-    def encode(self, texts, normalize_embeddings=True, show_progress_bar=False):
-        return np.array([[1.0] + [0.0] * 511 for _ in texts], dtype=float)
-
-
-def make_pdf(text: str) -> bytes:
-    w = PdfWriter()
-    page = w.add_blank_page(width=300, height=200)
-    font = DictionaryObject(
-        {
-            NameObject("/Type"): NameObject("/Font"),
-            NameObject("/Subtype"): NameObject("/Type1"),
-            NameObject("/BaseFont"): NameObject("/Helvetica"),
-        }
-    )
-    page[NameObject("/Resources")] = DictionaryObject(
-        {NameObject("/Font"): DictionaryObject({NameObject("/F1"): w._add_object(font)})}
-    )
-    stream = DecodedStreamObject()
-    stream.set_data(f"BT /F1 12 Tf 20 100 Td ({text}) Tj ET".encode("ascii"))
-    page[NameObject("/Contents")] = w._add_object(stream)
-    buf = io.BytesIO()
-    w.write(buf)
-    return buf.getvalue()
 
 
 @pytest.fixture()
@@ -179,6 +149,8 @@ def test_documents_upload_list_ask_delete(doc_client):
     src = r.json()["sources"][0]
     assert src["page"] == 1 and src["doc_id"] == doc_id and src["filename"] == "mini.pdf"
     assert "CT-001" in src["excerpt"]
+    assert src["score"] == src["fusion_score"] and src["rerank_score"] is None
+    assert src["vector_score"] >= 1.0
     full_text = "CT-001 Pistol Navi clear A"
     assert src["excerpt"] == full_text[src["excerpt_start"] : src["excerpt_end"]]
 
@@ -312,6 +284,26 @@ def test_stream_with_session_emits_query_and_saves(client, monkeypatch):
     assert msgs[3]["content"] == "这是流式回答"
     assert msgs[3]["sources"][0]["page"] == 201
     assert len(msgs[3]["sources"]) == 2
+
+
+def test_lifespan_closes_retriever_and_conversation_store(monkeypatch):
+    closed = []
+
+    class ClosingRetriever:
+        chunks = []
+
+        def close(self):
+            closed.append("retriever")
+
+    class ClosingConversations:
+        def close(self):
+            closed.append("conversations")
+
+    monkeypatch.setattr(app_mod, "Retriever", ClosingRetriever)
+    monkeypatch.setattr(app_mod, "ConversationStore", ClosingConversations)
+    with TestClient(app_mod.app):
+        pass
+    assert closed == ["retriever", "conversations"]
 
 
 def test_stream_unexpected_exception_emits_safe_error(client, monkeypatch):

@@ -209,8 +209,11 @@ function makeSourceChip(s) {
   const chip = el("button", "chip");
   chip.type = "button";
   const prefix = s.filename ? s.filename + " · " : "";
-  chip.textContent = prefix + "第" + s.page + "页 · " + Number(s.score || 0).toFixed(3);
-  chip.title = s.excerpt ? "点击查看原文 · 摘录：" + s.excerpt : "点击查看原文";
+  const finalScore = Number(s.score || 0);
+  const vecText = s.vector_score ? " · 向量相似度 " + Number(s.vector_score).toFixed(3) : "";
+  chip.textContent = prefix + "第" + s.page + "页 · 综合 " + finalScore.toFixed(4);
+  chip.title = "综合排序分 " + finalScore.toFixed(4) + vecText
+    + (s.excerpt ? " · 点击查看原文 · 摘录：" + s.excerpt : " · 点击查看原文");
   chip.addEventListener("click", () => openCitation(s));
   return chip;
 }
@@ -253,10 +256,16 @@ async function openCitation(s) {
       modalBody.appendChild(box);
     }
     const pageEl = el("div", "page-text");
-    let idx = s.excerpt ? fullText.indexOf(s.excerpt) : -1;
-    if (idx < 0 && s.excerpt && fullText.slice(s.excerpt_start, s.excerpt_end) === s.excerpt) {
-      idx = s.excerpt_start;
-    }
+    // 优先采用后端偏移（校验切片一致）；不一致时再按摘录内容查找首次出现位置
+    let idx = -1;
+    const validOffset = s.excerpt
+      && Number.isInteger(s.excerpt_start)
+      && Number.isInteger(s.excerpt_end)
+      && s.excerpt_start >= 0
+      && s.excerpt_end > s.excerpt_start
+      && fullText.slice(s.excerpt_start, s.excerpt_end) === s.excerpt;
+    if (validOffset) idx = s.excerpt_start;
+    if (idx < 0 && s.excerpt) idx = fullText.indexOf(s.excerpt);
     if (idx >= 0 && s.excerpt) {
       pageEl.appendChild(document.createTextNode(fullText.slice(0, idx)));
       const mark = document.createElement("mark");
