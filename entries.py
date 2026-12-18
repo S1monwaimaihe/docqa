@@ -30,8 +30,18 @@ def _extract_title(text: str, code: str) -> str:
 NOISE_PREFIXES = ("原始笔记",)
 
 
-def _clean_lines(text: str) -> list[str]:
-    lines: list[str] = []
+def _normalize_footer(line: str) -> str:
+    """页脚 `BOSHGG / Anubis / CT 防守方 7 / 201` → `BOSHGG / Anubis / CT 防守方`。"""
+    parts = [p.strip() for p in line.split("/") if p.strip()]
+    parts = [p for p in parts if not re.fullmatch(r"\d+", p)]
+    if parts:
+        parts[-1] = re.sub(r"\s+\d+$", "", parts[-1]).strip()
+    return " / ".join(parts)
+
+
+def _clean_lines(text: str) -> list[tuple[str, bool]]:
+    """返回 (清理/压缩后的行, 是否页脚); 去掉资料链接导航噪声，压缩页脚与战术图顺序行。"""
+    lines: list[tuple[str, bool]] = []
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
@@ -42,7 +52,14 @@ def _clean_lines(text: str) -> list[str]:
             continue
         if re.fullmatch(r"\d+\s*/\s*\d+", line):
             continue
-        lines.append(line)
+        if line.startswith("BOSHGG"):
+            lines.append((_normalize_footer(line), True))
+            continue
+        m = re.match(r"^原站战术图\s*(\d+)\s*/\s*(\d+)\s*[·•]\s*(.+)$", line)
+        if m:
+            lines.append((f"原站战术图 {m.group(1)}/{m.group(2)} · {m.group(3).strip()}", False))
+            continue
+        lines.append((line, False))
     return lines
 
 
@@ -64,16 +81,21 @@ def group_entries(chunks: list[dict]) -> list[dict]:
         page_texts = {str(c["page"]): c.get("text", "") for c in pages}
         page_nums = [int(c["page"]) for c in pages]
         seen_lines: set[str] = set()
+        footer_emitted = False
         parts: list[str] = []
         for c in pages:
             fresh: list[str] = []
-            for line in _clean_lines(c.get("text", "")):
+            for line, is_footer in _clean_lines(c.get("text", "")):
+                if is_footer:
+                    if footer_emitted:
+                        continue
+                    footer_emitted = True
                 if line != "续" and line in seen_lines:
                     continue
                 seen_lines.add(line)
                 fresh.append(line)
             if fresh:
-                parts.append(f"[第{c['page']}页]\n" + "\n".join(fresh))
+                parts.append(f"[第{c['page']}页] {fresh[0]}" + ("\n" + "\n".join(fresh[1:]) if len(fresh) > 1 else ""))
         text = "\n".join(parts)
         entries.append(
             {

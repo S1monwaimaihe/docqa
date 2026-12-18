@@ -23,6 +23,9 @@ CATALOG_HINTS = (
     "目录", "条目", "收录", "共有", "一共", "多少", "第一个", "首个",
     "标题", "地图", "命名", "顺序", "清单", "总览",
 )
+# 明确询问书名/封面/地图时，额外提升 cover 页排名（避免封面被长条目挤出 top-k）
+COVER_HINTS = ("标题", "这本", "战术库", "封面", "哪张地图", "什么地图")
+COVER_BOOST = 0.05
 # 混合检索：BM25（中文按二元组分词）+ 向量检索，RRF 融合
 TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+")
 BM25_K1 = 1.5
@@ -250,6 +253,15 @@ class Retriever:
             if cid in sparse_rank:
                 score += SPARSE_WEIGHT / (RRF_K + sparse_rank[cid])
             fused[cid] = score
+        if any(h in question for h in COVER_HINTS):
+            cover_ids = {
+                c["id"]
+                for c in self.chunks
+                if c.get("kind") == "cover" and (not doc_id or c.get("doc_id") == doc_id)
+            }
+            for cid in cover_ids:
+                dense_scores.setdefault(cid, 0.0)
+                fused[cid] = fused.get(cid, 0.0) + COVER_BOOST
         order = sorted(fused, key=lambda cid: (-fused[cid], -dense_scores.get(cid, -1e9)))
 
         def make_hit(

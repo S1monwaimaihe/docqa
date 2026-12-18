@@ -137,6 +137,21 @@ def test_entry_chunk_preferred_and_multi_page_excerpt():
     assert "B门同步行动" in prompt
 
 
+def test_cover_intent_boosts_cover_page():
+    hits = [
+        make_hit("p79", 79, "CT-048 非预瞄&穿点&双架三架runboost / A区\nAnubis", 0.52, kind="entry", codes=["CT-048"]),
+        make_hit("p69", 69, "CT-045 非预瞄&穿点&双架三架runboost / A区\nAnubis", 0.517, kind="entry", codes=["CT-045"]),
+        make_hit("p73", 73, "CT-046 非预瞄&穿点&双架三架runboost / B区\nAnubis", 0.503, kind="entry", codes=["CT-046"]),
+        make_hit("p90", 90, "T-006 夹B架构\nAnubis", 0.51, kind="entry", codes=["T-006"]),
+        make_hit("cover1", 1, "BOSHGG / CS2 TACTICAL LIBRARY\nAnubis 阿努比斯 · 职业战队战术本", 0.507, kind="cover"),
+    ]
+    r = make_retriever(hits, top_k=4)
+    got = r.search("这本战术库的标题是什么？涉及哪张地图？")
+    assert got[0]["page"] == 1
+    prompt = build_prompt("这本战术库的标题是什么？涉及哪张地图？", got)
+    assert "[anubis.pdf 第1页]" in prompt and "CS2 TACTICAL LIBRARY" in prompt
+
+
 def test_build_prompt_with_filename():
     hits = [{"page": 7, "text": "CT-001 手枪局 | Navi清A外-41", "score": 0.9, "filename": "book.pdf"}]
     prompt = build_prompt("CT-001 是什么？", hits)
