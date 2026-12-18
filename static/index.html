@@ -57,6 +57,9 @@
   .page-image-full { display: block; max-width: 100%; height: auto; margin: 0 auto 8px; border-radius: 8px; }
   .image-card:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
   .image-card.failed { cursor: default; opacity: .75; }
+  .image-card.hit-page { border-color: #2563eb; box-shadow: 0 0 0 1px #bfdbfe; }
+  .image-hit-badge { position: absolute; top: 8px; left: 8px; font-size: 10px; padding: 1px 6px; border-radius: 999px; background: #2563eb; color: #fff; }
+  .image-card { position: relative; }
   .image-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px; }
   .image-tool-btn { padding: 5px 10px; font-size: 12px; border-radius: 7px; }
   .image-tool-btn:disabled { opacity: .45; cursor: not-allowed; }
@@ -375,7 +378,7 @@ async function renderAnswerImages(state, sources) {
       const key = s.doc_id + ":" + page;
       if (seen.has(key)) continue;
       seen.add(key);
-      chosen.push(Object.assign({}, s, { page: Number(page) }));
+      chosen.push(Object.assign({}, s, { page: Number(page), hitPage: Number(s.page) }));
     }
   }
   if (!chosen.length) return;
@@ -419,7 +422,14 @@ async function renderAnswerImages(state, sources) {
       card.setAttribute("aria-label", label + " 加载失败");
     });
     card.appendChild(im);
-    card.appendChild(el("span", "image-caption", (source.filename || "文档") + " · 第" + source.page + "页"));
+    const captionText = (source.filename || "文档") + " · 第" + source.page + "页"
+      + (cards.length > 1 ? " · 图" + (idx + 1) + "/" + cards.length : "");
+    card.appendChild(el("span", "image-caption", captionText));
+    if (source.hitPage && Number(source.page) === Number(source.hitPage)) {
+      card.classList.add("hit-page");
+      const badge = el("span", "image-hit-badge", "命中页");
+      card.appendChild(badge);
+    }
     card.addEventListener("click", () => openImageGallery(cards, idx));
     grid.appendChild(card);
   });

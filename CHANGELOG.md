@@ -623,3 +623,25 @@ curl http://localhost:8000/health
 **验证**：
 - `ruff`、`mypy`（13 files）通过；单测/集成 **104 passed**（未设 `QDRANT_TEST_URL` 时 103 passed / 1 skipped），覆盖率 **90.25%**；E2E **4 passed**
 - 现网 registry 检查：`schema_meta` document_store=2、documents.source_path 为 POSIX 相对路径（`data/anubis...`、`data/uploads/8b81f6e523.pdf`）、`entry_schema_version=1`、`journal_mode=wal`、`busy_timeout=5000`
+
+---
+
+## 21. RAG / 评估细节批次（2026-12-18）
+
+| 项 | 实现 |
+|---|---|
+| Mirage 与跨文档评估 | `eval_set.json` 45 → **62 题**（37→54 正例）：新增 14 道 Mirage 题（m01–m14，覆盖 CT/T 名称、购买配置、道具投法、多页条目）+ 3 道跨文档题（x01–x03，`doc_id: null`、`require_all_pages`、`require_docs` 校验同时引用两个文档文件名）；`FIXTURE_DOCS` 注册 Mirage 源 PDF；`ensure_fixture_docs` 兼容 `doc_id=None` |
+| 评估性能 | `eval._get_pdf_reader` 按 `(resolve路径, size, mtime_ns)` 缓存 `PdfReader`，避免每题重开 26–31MB PDF |
+| 评估稳定性 | 新增 `--repeat N`：每题采样 N 次，结果带 `passes/runs/pass_rate`，summary 增加 `repeat/positive_pass_rate/negative_pass_rate`，token 均值为总 token/(题数×N) |
+| Prompt 再压缩 | 条目内 `原站战术图共 N 张 · 按来源顺序排列` 仅保留一次；Prompt 指令精简但保留 CT-001 / CT-040 命名示例（实验中删掉 CT-040 示例导致 q07 答成“B区架构”，已恢复）；最终单轮 prompt 641/题（62 题混合）、多轮 790/题 |
+| 图片裁剪覆盖 | `_crop_desktop_screenshot` 放宽到 900px 宽 / 宽高比 1.2–2.05，并改用“亮竖线 + 右侧暗块”检测任务栏边界；覆盖 1024×768 浏览器截图；纯地图 1024×1024、1584×1584 不裁（标题/地址栏跳变检测不满足） |
+| 精确高亮/图片标注 | 答案图片卡片增加 `图 i/N` 序号；多页条目中摘录命中页对应的图片加蓝色边框与“命中页”角标；条目内摘录仍使用所选命中页的真实偏移 |
+| 扫描版 PDF（OCR） | 新增 `ocr.py`（RapidOCR / onnxruntime 懒加载）；`parse_pdf` 对无文字页面提取最大内嵌图并 OCR，识别出文本后正常切片/编码/建条目；纯图片 PDF 不再直接 400，全部空仍报错；新增 OCR 兜底单测；依赖新增 `rapidocr-onnxruntime`（含 opencv/onnxruntime 等） |
+| 评估题修正 | m04 原关键词过严（回答“对手已给过点烟的情况”已正确），改关键词为 `["点烟"]`；m13 `三人半甲` 因“三人购买半甲”断词误判，改为 `["半甲","拆弹器","手雷"]` |
+
+### 真实评估（扩展 62 题 + 多轮）
+
+- 单轮：**54/54 + 8/8**（errors 0），`images_checked=50`、`image_issues=0`；5.98s，prompt 641 / completion 381（合计 39759 / 23634）
+- 多轮：**8/8**，errors 0，`images_checked=7`、`image_issues=0`；6.12s，prompt 790 / completion 282（合计 6322 / 2257）
+- 本地实测 OCR：纯图片 PDF 识别出 "CT-O01 TACTICAL LIBRARY"（存在 0/O 误识别，属 OCR 正常误差；文本成功入库）
+- 测试：`ruff`、`mypy`（14 files）通过；单测/集成 **105 passed**（未设 `QDRANT_TEST_URL` 时 104 passed / 1 skipped），覆盖率 **88.57%**；E2E 4 passed

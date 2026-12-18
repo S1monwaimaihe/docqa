@@ -1,9 +1,11 @@
 import hashlib
+import io
 import logging
 import sqlite3
 
 import numpy as np
 import pytest
+from PIL import Image
 
 from constants import EMBED_DIM, EMBED_MODEL, INDEX_SCHEMA_VERSION
 from ingest import doc_id_from_bytes, extract_codes, ingest_pdf, parse_pdf
@@ -266,3 +268,28 @@ def test_entry_schema_version_detects_mismatch(caplog):
     assert entry_schema_current(store) is False
     assert "rebuild-entries" in caplog.text
     store.close()
+
+
+def test_parse_pdf_ocr_fallback_for_scanned_pdf(monkeypatch):
+    import ingest
+
+    img = Image.new("RGB", (400, 160), (255, 255, 255))
+    buf = io.BytesIO()
+    img.save(buf, format="PDF")
+    data = buf.getvalue()
+    assert parse_pdf_text(data) == ""
+
+    monkeypatch.setattr(ingest, "ocr_pil_image", lambda im: "CT-001 扫描页战术\n手枪局")
+    chunks = parse_pdf(data)
+    assert len(chunks) == 1 and chunks[0]["codes"] == ["CT-001"]
+    assert "扫描页战术" in chunks[0]["text"]
+
+    monkeypatch.setattr(ingest, "ocr_pil_image", lambda im: "")
+    with pytest.raises(ValueError, match="OCR"):
+        parse_pdf(data)
+
+
+def parse_pdf_text(data: bytes) -> str:
+    from pypdf import PdfReader
+
+    return (PdfReader(io.BytesIO(data)).pages[0].extract_text() or "").strip()

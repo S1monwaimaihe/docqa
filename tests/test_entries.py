@@ -29,8 +29,8 @@ def test_group_entries_merges_pages_and_keeps_page_texts():
     assert "续" in e7["text"]
     # 条目父块去掉资料链接噪声与续页重复标题，压缩并去重页脚，但保留原站战术图顺序与 BOSHGG 信息
     assert "原始笔记" not in e7["text"] and "资料 1" not in e7["text"]
-    assert "原站战术图 1/2 · 按来源顺序排列" in e7["text"]
-    assert "原站战术图 2/2 · 按来源顺序排列" in e7["text"]
+    assert e7["text"].count("原站战术图共 2 张 · 按来源顺序排列") == 1
+    assert "原站战术图 1/2" not in e7["text"]
     assert e7["text"].count("CT-007 第一时间清点 / 中路 / C9 中出(丢桥烟)-131") == 1
     assert e7["text"].count("BOSHGG / Anubis / CT 防守方") == 1
     assert " / 201" not in e7["text"] and " 14 / " not in e7["text"]

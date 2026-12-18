@@ -59,9 +59,9 @@ def _normalize_footer(line: str) -> str:
     return " / ".join(parts)
 
 
-def _clean_lines(text: str) -> list[tuple[str, bool]]:
-    """返回 (清理/压缩后的行, 是否页脚); 去掉资料链接导航噪声，压缩页脚与战术图顺序行。"""
-    lines: list[tuple[str, bool]] = []
+def _clean_lines(text: str) -> list[tuple[str, str]]:
+    """返回 (清理/压缩后的行, 类型)；类型: footer / order / text。"""
+    lines: list[tuple[str, str]] = []
     for raw in text.splitlines():
         line = raw.strip()
         if not line:
@@ -73,13 +73,13 @@ def _clean_lines(text: str) -> list[tuple[str, bool]]:
         if re.fullmatch(r"\d+\s*/\s*\d+", line):
             continue
         if line.startswith("BOSHGG"):
-            lines.append((_normalize_footer(line), True))
+            lines.append((_normalize_footer(line), "footer"))
             continue
         m = re.match(r"^原站战术图\s*(\d+)\s*/\s*(\d+)\s*[·•]\s*(.+)$", line)
         if m:
-            lines.append((f"原站战术图 {m.group(1)}/{m.group(2)} · {m.group(3).strip()}", False))
+            lines.append((f"原站战术图共 {m.group(2)} 张 · {m.group(3).strip()}", "order"))
             continue
-        lines.append((line, False))
+        lines.append((line, "text"))
     return lines
 
 
@@ -102,14 +102,19 @@ def group_entries(chunks: list[dict]) -> list[dict]:
         page_nums = [int(c["page"]) for c in pages]
         seen_lines: set[str] = set()
         footer_emitted = False
+        order_emitted = False
         parts: list[str] = []
         for c in pages:
             fresh: list[str] = []
-            for line, is_footer in _clean_lines(c.get("text", "")):
-                if is_footer:
+            for line, kind in _clean_lines(c.get("text", "")):
+                if kind == "footer":
                     if footer_emitted:
                         continue
                     footer_emitted = True
+                elif kind == "order":
+                    if order_emitted:
+                        continue
+                    order_emitted = True
                 if line != "续" and line in seen_lines:
                     continue
                 seen_lines.add(line)

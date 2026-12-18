@@ -43,5 +43,22 @@
   {"id": "q36", "type": "positive", "question": "HELIOS 项目的管理控制台使用哪个端口？", "keywords": ["9443"], "pages": [2], "doc_id": "orion"},
   {"id": "q37", "type": "positive", "question": "HELIOS 由哪个团队负责？", "keywords": ["NOVA"], "pages": [2], "doc_id": "orion"},
   {"id": "n07", "type": "negative", "question": "ORION 项目的 CEO 是谁？", "keywords": [], "pages": [], "doc_id": "orion"},
-  {"id": "n08", "type": "negative", "question": "CT-001 的战术名称是什么？", "keywords": [], "pages": [], "doc_id": "orion"}
+  {"id": "n08", "type": "negative", "question": "CT-001 的战术名称是什么？", "keywords": [], "pages": [], "doc_id": "orion"},
+  {"id": "m01", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 CT-001 手枪局战术名称和购买配置是什么？", "keywords": ["Faze重A", "半甲", "双枪"], "pages": [7]},
+  {"id": "m02", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 CT-007 的战术名称是什么？", "keywords": ["BIG", "第一时间清中"], "pages": [13, 14]},
+  {"id": "m03", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 CT-011 叫什么？", "keywords": ["第1.5时间反清中路"], "pages": [20]},
+  {"id": "m04", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 CT-013 在什么情况下从拱门投中远闪？", "keywords": ["点烟"], "pages": [22]},
+  {"id": "m05", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 CT-030 战术名称是什么？", "keywords": ["顶A1近点看两边"], "pages": [45]},
+  {"id": "m06", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 T-001 战术名称是什么？", "keywords": ["G2", "A爆弹-41"], "pages": [78]},
+  {"id": "m07", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 T-021 的装备和 B 包闪投法是什么？", "keywords": ["一烟两闪", "P250", "B2"], "pages": [106, 107]},
+  {"id": "m08", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 T-030 前期放点默认战术是什么？", "keywords": ["第二时间出中", "Jungle"], "pages": [122, 123, 124]},
+  {"id": "m09", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 T-046 名称是什么？", "keywords": ["小蜜蜂", "藏烟"], "pages": [153, 154]},
+  {"id": "m10", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 T-052 中谁负责跳投超市门口烟？", "keywords": ["四号位", "超市门口烟"], "pages": [161, 162]},
+  {"id": "m11", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 T-064 名称和核心配合是什么？", "keywords": ["Mouz", "中期夹B", "黑屋"], "pages": [178, 179, 180, 181, 182]},
+  {"id": "m12", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 T-089 属于哪类战术、名称是什么？", "keywords": ["非预瞄", "双架三架runboost"], "pages": [230, 231, 232, 233]},
+  {"id": "m13", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 CT-005 重B-302 的购买配置是什么？", "keywords": ["半甲", "拆弹器", "手雷"], "pages": [11]},
+  {"id": "m14", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 T-050 小蜜蜂 B爆弹-41 的 B 小烟怎么投？", "keywords": ["B小烟", "W跳投"], "pages": [158]},
+  {"id": "x01", "type": "positive", "doc_id": null, "tags": ["cross"], "question": "anubis 和 Mirage 的 CT-007 分别是哪个战队的什么战术？", "keywords": ["C9", "中出", "BIG", "清中"], "pages": [13], "require_all_pages": true, "require_docs": ["anubis", "8b81f6e523"]},
+  {"id": "x02", "type": "positive", "doc_id": null, "tags": ["cross"], "question": "anubis 的 T-072 和 Mirage 的 CT-013 分别是什么战术？", "keywords": ["静音接触A厅", "第二时间清中远"], "pages": [184, 22], "require_all_pages": true, "require_docs": ["anubis", "8b81f6e523"]},
+  {"id": "x03", "type": "positive", "doc_id": null, "tags": ["cross"], "question": "anubis 的 T-081 和 Mirage 的 T-089 分别是哪一方的什么战术？", "keywords": ["非预瞄位", "双架三架runboost"], "pages": [200, 230], "require_all_pages": true, "require_docs": ["anubis", "8b81f6e523"]}
 ]

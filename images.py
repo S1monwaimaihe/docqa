@@ -87,7 +87,7 @@ def _cache_dir(doc_id: str, page: int) -> Path:
 def _crop_desktop_screenshot(im):
     """裁剪桌面浏览器截图的顶部浏览器栏、底部视频控制条与右侧系统任务栏（仅高置信度匹配时生效）。"""
     width, height = im.size
-    if width < 1000 or not (1.55 <= width / max(height, 1) <= 2.0):
+    if width < 900 or not (1.2 <= width / max(height, 1) <= 2.05):
         return im
     gray = np.asarray(im.convert("L"), dtype=np.float32)
     row_means = gray.mean(axis=1)
@@ -106,10 +106,11 @@ def _crop_desktop_screenshot(im):
         return im
     col_means = gray[top:body_bottom, :].mean(axis=0)
     right = width
-    for x in range(int(width * 0.9), int(width * 0.985)):
-        left_ref = col_means[max(0, x - 4)]
-        right_ref = col_means[min(width - 1, x + 4)]
-        if col_means[x] > 80 and col_means[x] >= left_ref + 20 and col_means[x] >= right_ref + 20:
+    for x in range(int(width * 0.85), int(width * 0.985)):
+        if float(col_means[x]) <= 150:
+            continue
+        right_block = col_means[min(width - 1, x + 8) : min(width, x + 16)]
+        if len(right_block) and float(right_block.mean()) < 140:
             right = x
             break
     box = (0, top, right, body_bottom)

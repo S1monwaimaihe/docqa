@@ -8,6 +8,7 @@ from pypdf import PdfReader
 
 from constants import ID_RE
 from entries import group_entries
+from ocr import ocr_pil_image
 from store import DocumentStore, DuplicateDocumentError
 
 logger = logging.getLogger("docqa.ingest")
@@ -33,11 +34,47 @@ def doc_id_from_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:10]
 
 
+def _ocr_page(page) -> str:
+    """提取页内最大内嵌图并 OCR（用于无文字扫描页）。"""
+    best = None
+    best_area = 0
+    try:
+        images = list(page.images)
+    except Exception:
+        return ""
+    for img_file in images:
+        try:
+            im = img_file.image
+            if im is None:
+                continue
+            width, height = im.size
+            if width < 64 or height < 64:
+                continue
+            if width * height > best_area:
+                best_area = width * height
+                best = im
+        except Exception:
+            continue
+    if best is None:
+        return ""
+    try:
+        return ocr_pil_image(best).strip()
+    finally:
+        try:
+            best.close()
+        except Exception:
+            pass
+
+
 def parse_pdf(data: bytes) -> list[dict]:
     reader = PdfReader(io.BytesIO(data))
     chunks: list[dict] = []
     for page_no, page in enumerate(reader.pages, 1):
         text = (page.extract_text() or "").strip()
+        if not text:
+            text = _ocr_page(page)
+            if text:
+                logger.info("第%d页无文本，已通过 OCR 识别", page_no)
         if text:
             chunks.append(
                 {
@@ -48,7 +85,7 @@ def parse_pdf(data: bytes) -> list[dict]:
                 }
             )
     if not chunks:
-        raise ValueError("PDF 中没有可提取的文本")
+        raise ValueError("PDF 中没有可提取的文本（扫描版需 OCR 识别出内容）")
     return chunks
 
 
