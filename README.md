@@ -59,22 +59,24 @@ uv run python eval.py --multiturn  # 多轮改写评估集 8 题，写 data/eval
 
 **前端 E2E（`e2e/`）**：`tests/e2e/mock_app.py` 启动真实 FastAPI 应用（仅把 Retriever / LLM / 改写替换为确定性桩），Playwright 在真实 Chrome 中覆盖：首屏文档加载与引用弹层 `<mark>` 高亮、复制回答、多轮追问改写提示、历史会话回放与引用恢复、会话重命名/删除、上传进度与文档删除、停止生成及停止后继续提问。CI 若 runner 未自带 Chrome，会自动 `playwright install --with-deps chromium` 并切换浏览器。
 
-最近一次单轮评估（2026-12-18，模型 `deepseek-flash`，P0 加固后）：
+最近一次单轮评估（2026-12-18，模型 `deepseek-flash`，q26 关键词校正后）：
 
 | 指标 | 结果 |
 |---|---|
 | 正例 / 负例通过 | 37/37、8/8（errors 0） |
-| 平均延迟 | 4.95 s（受上游网络波动影响） |
-| 平均 tokens | prompt 708 / completion 239（45 题合计 31851 / 10762） |
+| 平均延迟 | 5.08 s（受上游网络波动影响） |
+| 平均 tokens | prompt 708 / completion 238（45 题合计 31851 / 10710） |
 | 与 W2 全文基线相比 | prompt 约 19.7k → 708（约 -96%） |
+
+> 评估集维护：`q26` 原关键词 `1人烟火` 在模型回答「1人**购买**烟火」时发生字面误判（回答语义与引用正确），现调整为更语义稳定的 `["烟火","半甲"]`。
 
 多轮评估（`eval_multiturn.json`，8 题：跨 CT/T 条目、跨 anubis/orion 文档、追问「它 / 那 CT-012 呢 / 负责它的团队」）：
 
 | 指标 | 结果 |
 |---|---|
 | 通过 | 8/8（8 题均触发改写，errors 0） |
-| 平均延迟 | 6.20 s（含改写调用 + 回答调用，受上游网络波动影响） |
-| 平均 tokens | prompt 838 / completion 260（合计 6703 / 2079，含改写 Prompt） |
+| 平均延迟 | 6.56 s（含改写调用 + 回答调用，受上游网络波动影响） |
+| 平均 tokens | prompt 855 / completion 383（合计 6841 / 3067，含改写 Prompt） |
 
 > 多文档评估使用 `fixtures/orion.pdf`（两页英文模拟文档，`doc_id=orion`），由 `eval.py` 临时入库并在评估结束（含失败/异常）时自动清理，不会污染现有文档库；评估中单题 LLM 异常会记为 `ERROR` 并继续后续题目。
 

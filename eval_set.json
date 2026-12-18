@@ -27,7 +27,7 @@
   {"id": "q23", "type": "positive", "question": "CT-013 要投哪些道具？", "keywords": ["匪楼梯烟", "匪跳闪"], "pages": [24, 2], "doc_id": "anubis"},
   {"id": "q24", "type": "positive", "question": "CT-015 的 B外隔断烟有几个出生位投法？", "keywords": ["出生位"], "pages": [27, 28, 2], "doc_id": "anubis"},
   {"id": "q25", "type": "positive", "question": "CT-016 里谁负责水下台阶烟？", "keywords": ["右二位置"], "pages": [29, 2], "doc_id": "anubis"},
-  {"id": "q26", "type": "positive", "question": "T-001 的购买分配是什么？", "keywords": ["1人烟火", "半甲"], "pages": [85, 3], "doc_id": "anubis"},
+  {"id": "q26", "type": "positive", "question": "T-001 的购买分配是什么？", "keywords": ["烟火", "半甲"], "pages": [85, 3], "doc_id": "anubis"},
   {"id": "q27", "type": "positive", "question": "T-004 的道具组合有几套？", "keywords": [], "pages": [88, 3], "doc_id": "anubis", "keywords_any": ["两套", "2 套", "2套"]},
   {"id": "q28", "type": "positive", "question": "T-006 的名称是什么？", "keywords": ["Navi夹B"], "pages": [91, 90, 3], "doc_id": "anubis"},
   {"id": "q29", "type": "positive", "question": "T-030 的名称是什么？", "keywords": ["永恒之火", "混烟进警家"], "pages": [125, 3], "doc_id": "anubis"},

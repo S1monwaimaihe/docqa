@@ -432,3 +432,13 @@ curl http://localhost:8000/health
 - `QDRANT_TEST_URL=http://127.0.0.1:6333 uv run pytest -q --cov=. --cov-fail-under=80` → 80 passed
 - `uv run pytest -q e2e --no-cov` → **4 passed**（本机 Chrome headless）
 - Docker 镜像重建并验证健康；CI 触发后验证含 ruff/mypy/pytest+coverage/Playwright E2E 全链路结果
+
+---
+
+## 14. 评估关键词校正（2026-12-18）
+
+- 复跑真实模型评估发现单轮 `q26`（T-001 的购买分配）出现字面误判：模型回答「1人购买烟火、1人购买烟加两颗闪光弹，其余3人购买半甲 [第85页]」语义与引用均正确，但原关键词 `["1人烟火","半甲"]` 因多出“购买”两字不匹配。
+- 将 `eval_set.json` 中 `q26.keywords` 调整为更语义稳定的 `["烟火","半甲"]`，避免同一含义的不同措辞误杀。
+- 复跑 `eval.py`：**37/37 + 8/8**，errors 0；平均延迟 5.08s，prompt 708 / completion 238（45 题合计 31851 / 10710）；`q26` PASS（引用 `[85]`）。
+- 同期多轮复跑：**8/8**（8 题全部触发改写，errors 0），平均延迟 6.56s，prompt 855 / completion 383（合计 6841 / 3067）。
+- 评估后 `/documents` 仍仅有 `anubis`、`mirage` 两份文档（`orion` 夹具已自动清理）。
