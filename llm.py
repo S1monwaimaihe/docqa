@@ -6,6 +6,7 @@ from collections.abc import Iterator
 import httpx
 
 from config import settings
+from metrics import metrics
 
 logger = logging.getLogger("docqa.llm")
 
@@ -65,6 +66,7 @@ def chat(prompt: str) -> str:
                     attempt, data.get("model", settings.deepseek_model),
                     u.get("prompt_tokens", 0), u.get("completion_tokens", 0), elapsed,
                 )
+                metrics.record_llm(int(u.get("prompt_tokens", 0) or 0), int(u.get("completion_tokens", 0) or 0), True)
                 return content
 
         if attempt < settings.max_retries:
@@ -129,5 +131,10 @@ def chat_stream(prompt: str) -> Iterator[str]:
         usage.get("prompt_tokens", 0),
         usage.get("completion_tokens", 0),
         elapsed,
+    )
+    metrics.record_llm(
+        int(usage.get("prompt_tokens", 0) or 0),
+        int(usage.get("completion_tokens", 0) or 0),
+        True,
     )
 

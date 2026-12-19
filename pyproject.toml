@@ -1,6 +1,6 @@
 [project]
 name = "docqa"
-version = "0.1.0"
+version = "0.2.0"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.168.1",
@@ -57,10 +57,12 @@ skip_empty = true
 python_version = "3.12"
 files = [
     "app.py",
+    "build_index.py",
     "config.py",
     "constants.py",
     "conversation.py",
     "entries.py",
+    "eval.py",
     "images.py",
     "ingest.py",
     "llm.py",
@@ -70,6 +72,9 @@ files = [
     "rag.py",
     "rewrite.py",
     "store.py",
+    "scripts/backup.py",
+    "scripts/prune_images.py",
+    "scripts/restore.py",
 ]
 check_untyped_defs = true
 no_implicit_optional = true

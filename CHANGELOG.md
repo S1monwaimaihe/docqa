@@ -661,3 +661,22 @@ curl http://localhost:8000/health
 | E2E | mock 回答加入列表+表格；“多页测试”命中 `pages=[1,2]` 验证 chip 显示 `第1-2页` 且图片按引用页加载；原重命名/删除/删除文档测试改为操作自定义模态框并校验焦点；新增会话搜索/导出下载/390px 移动端无溢出场景；E2E 4 → **6 passed** |
 
 **验证**：`ruff`、`mypy`（14 files）通过；单测/集成 **106 passed**，覆盖率 **88.60%**；Playwright E2E **6 passed**；缓存/评估/OCR 等此前验证保持有效。
+
+---
+
+## 23. 工程 / 上线细节批次（2026-12-19）
+
+| 项 | 实现 |
+|---|---|
+| 版本与许可 | `pyproject.toml` / 镜像 tag 升至 `0.2.0`（compose `docqa:0.2.0`）；新增 MIT `LICENSE`（Copyright 2026 S1monwaimaihe） |
+| 发布与供应链 | 新增 `.github/workflows/docker-publish.yml`：push `v*` tag 或手动触发 → buildx 构建 → Trivy 扫描 HIGH/CRITICAL（`ignore-unfixed`，exit-code 1 阻断）→ 登录 GHCR 推送 `<tag>` 与 `sha-<短SHA>`；新增 `.github/dependabot.yml`（github-actions / docker / uv 每周）；README 增加发布步骤 |
+| mypy / 覆盖率 | mypy 文件扩至 19 个：新增 `eval.py`、`build_index.py`、`scripts/backup.py`、`scripts/restore.py`、`scripts/prune_images.py`，全部通过；CI `--cov-fail-under` 80→**85**（当前 85.83%） |
+| `/health` `/ready` 语义 | 新增 `_chunk_counts()` 拆分页块与条目父块：`/health`、`/ready` 返回 `{"status", "chunks"(总), "page_chunks", "entries"}`；`/metrics` 的 `docqa_chunks` 改为页块数并新增 `docqa_entries`；同步测试与 README |
+| 观测指标 | `metrics.py` 扩展：请求耗时直方图桶（0.05–60s +Inf，支持 `histogram_quantile`）、`docqa_slow_requests_total{path}`（≥2s）、`docqa_llm_requests_total{status}`、`docqa_llm_prompt_tokens_total`、`docqa_llm_completion_tokens_total`、`docqa_llm_estimated_cost_usd_total`（按 `LLM_PRICE_INPUT_PER_1M`/`LLM_PRICE_OUTPUT_PER_1M` 估算）、`docqa_image_failures_total{kind}`；`llm.py` 成功调用记录 token，app LLMError 记录失败；`config.py` 增加可选单价字段（默认 0） |
+| 备份恢复 | 新增 `scripts/backup.py` / `restore.py`：SQLite online backup API 备份 `data/*.sqlite`；复制 `uploads/*` 与 `data/*.pdf` 源文件；Qdrant 创建并下载集合快照到 `qdrant.snapshot`（下载后清理 Qdrant 端临时快照）；写 `manifest.json`（文件 size/sha256、集合、时间）；恢复用 SQLite backup API 写回、复制文件、`snapshots/upload?priority=snapshot`（可选 `--recreate-qdrant`、`--clean-uploads`、`--skip-qdrant`）；不备份/恢复 `data/images`（派生缓存） |
+| 测试 | 更新 health 断言；新增 metrics 直方图/慢请求/token 成本/图片失败单测；新增 backup/restore roundtrip 与跳过 Qdrant 单测；总计 **109 passed**，覆盖率 **85.83%**；E2E **6 passed** |
+
+**验证**：
+- `ruff`、`mypy`（19 files）通过；`pytest --cov --cov-fail-under=85` 通过（109 passed / 85.83%）；E2E 6 passed
+- 真实备份验证：`scripts/backup.py` 生成 `registry.sqlite`（65,536B）+ `uploads/8b81f6e523.pdf`（31.77MB）+ `qdrant.snapshot`（16,554,496B）+ manifest（含 sha256）；`scripts/restore.py --skip-qdrant` 到临时目录恢复出两份文档注册信息与 uploads 文件，且不含 `images/`；验证产物已清理；实测 Qdrant 临时快照下载后自动 DELETE（HTTP 200）
+- 镜像重建为 `docqa:0.2.0`，容器 healthy，`/ready` 返回 `chunks=698, page_chunks=441, entries=257`

@@ -9,3 +9,5 @@ data/
 coverage.xml
 htmlcov/
 .coverage
+
+backups/

@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from config import settings
 from conversation import ConversationStore
 from entries import entry_schema_current
 from images import backfill_source_paths, get_image_file, page_images, remove_document_images
@@ -220,9 +221,16 @@ def _session_history(session_id: str | None) -> list[dict]:
     return conv.recent_history(session_id, max_messages=HISTORY_LIMIT)
 
 
+def _chunk_counts(rt) -> tuple[int, int]:
+    chunks = getattr(rt, "chunks", []) if rt is not None else []
+    entries = sum(1 for c in chunks if c.get("kind") == "entry")
+    return len(chunks) - entries, entries
+
+
 @app.get("/health")
 def health() -> dict:
-    return {"status": "ok", "chunks": len(retriever.chunks) if retriever else 0}
+    pages, entries = _chunk_counts(retriever)
+    return {"status": "ok", "chunks": pages + entries, "page_chunks": pages, "entries": entries}
 
 
 @app.get("/ready")
@@ -238,17 +246,25 @@ def ready() -> dict:
             status_code=503,
             detail={"status": "not_ready", "reason": "storage_unavailable"},
         ) from exc
-    return {"status": "ready", "chunks": len(rt.chunks)}
+    pages, entries = _chunk_counts(rt)
+    return {"status": "ready", "chunks": pages + entries, "page_chunks": pages, "entries": entries}
 
 
 @app.get("/metrics")
 def get_metrics() -> PlainTextResponse:
-    chunks = len(retriever.chunks) if retriever is not None else 0
+    pages, entries = _chunk_counts(retriever)
     store = getattr(retriever, "store", None)
     docs = len(store.list_documents()) if store is not None else 0
     sessions = len(conversations.list_sessions()) if conversations is not None else 0
     return PlainTextResponse(
-        metrics.render(chunks=chunks, documents=docs, sessions=sessions),
+        metrics.render(
+            chunks=pages,
+            entries=entries,
+            documents=docs,
+            sessions=sessions,
+            input_price_per_1m=settings.llm_price_input_per_1m,
+            output_price_per_1m=settings.llm_price_output_per_1m,
+        ),
         media_type="text/plain; version=0.0.4; charset=utf-8",
     )
 
@@ -430,6 +446,7 @@ def ask(req: AskRequest) -> AskResponse:
     try:
         answer = chat(build_prompt(rewritten, hits))
     except LLMError as exc:
+        metrics.record_llm(0, 0, ok=False)
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     sources = [Source(**_source_dict(h)) for h in hits]
     if req.session_id:
@@ -496,6 +513,7 @@ async def stream_answer_events(
             parts.append(delta)
             yield f"data: {json.dumps({'delta': delta}, ensure_ascii=False)}\n\n"
     except LLMError as exc:
+        metrics.record_llm(0, 0, ok=False)
         yield f"event: error\ndata: {json.dumps({'detail': str(exc)}, ensure_ascii=False)}\n\n"
         return
     except asyncio.CancelledError:

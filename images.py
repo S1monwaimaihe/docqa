@@ -9,6 +9,8 @@ from typing import Any
 import numpy as np
 from pypdf import PdfReader
 
+from metrics import metrics
+
 logger = logging.getLogger("docqa.images")
 
 UPLOAD_DIR = Path("data/uploads")
@@ -245,6 +247,7 @@ def page_images(doc: dict, page: int) -> list[dict]:
             )
             return entries
         except Exception:
+            metrics.record_image_failure("extract")
             logger.warning("提取页面图片失败 doc_id=%s page=%s", doc_id, page, exc_info=True)
             return []
 

@@ -22,3 +22,34 @@ def test_metrics_render_contains_counters_and_gauges():
     assert "docqa_chunks 201" in text
     assert "docqa_documents 2" in text
     assert "docqa_sessions 3" in text
+
+
+def test_metrics_histogram_slow_llm_cost_and_image_failures():
+    from metrics import Metrics
+
+    m = Metrics()
+    m.record("POST", "/ask", 200, 0.2)
+    m.record("POST", "/sessions/abc/messages", 200, 3.0)
+    m.record_llm(1_000_000, 500_000, ok=True)
+    m.record_llm(0, 0, ok=False)
+    m.record_image_failure("extract")
+    body = m.render(
+        chunks=5,
+        entries=2,
+        documents=1,
+        sessions=1,
+        input_price_per_1m=1.0,
+        output_price_per_1m=2.0,
+    )
+    assert "docqa_entries 2" in body
+    assert 'docqa_slow_requests_total{path="/ask"} 1' not in body
+    assert 'docqa_slow_requests_total{path="/sessions/{session_id}/messages"} 1' in body
+    assert 'docqa_request_duration_seconds_bucket{path="/ask",le="0.25"} 1' in body
+    assert 'docqa_request_duration_seconds_bucket{path="/ask",le="0.1"} 0' in body
+    assert "docqa_request_duration_seconds_bucket{path=\"/ask\",le=\"+Inf\"} 1" in body
+    assert 'docqa_llm_requests_total{status="ok"} 1' in body
+    assert 'docqa_llm_requests_total{status="error"} 1' in body
+    assert "docqa_llm_prompt_tokens_total 1000000" in body
+    assert "docqa_llm_completion_tokens_total 500000" in body
+    assert "docqa_llm_estimated_cost_usd_total 2.000000" in body
+    assert 'docqa_image_failures_total{kind="extract"} 1' in body

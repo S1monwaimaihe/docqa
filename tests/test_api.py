@@ -76,7 +76,7 @@ def doc_client(monkeypatch, tmp_path):
 def test_health(client):
     r = client.get("/health")
     assert r.status_code == 200
-    assert r.json() == {"status": "ok", "chunks": 2}
+    assert r.json() == {"status": "ok", "chunks": 2, "page_chunks": 2, "entries": 0}
 
 
 def test_index_page(client):
