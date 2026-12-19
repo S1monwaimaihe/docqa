@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     metrics_db: str = ""
 
     # 存储与检索配置（.env 与环境变量均生效；环境变量优先）
-    qdrant_url: str = "http://localhost:6333"
+    qdrant_url: str = "http://127.0.0.1:6333"
     qdrant_collection: str = "docqa_chunks"
     docqa_registry: str = "data/registry.sqlite"
     use_query_rewrite: bool = True

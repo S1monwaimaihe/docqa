@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 import app as app_mod
 import images
 import ingest
-from auth import UserStore, hash_password, verify_password
+from auth import MAX_LOGIN_FAILURES, RateLimiter, UserStore, hash_password, verify_password
 from conversation import ConversationStore
 from ingest import ingest_pdf
 from rag import Retriever
@@ -54,7 +54,7 @@ def test_password_hash_and_user_store_lifecycle(tmp_path):
     reopened = UserStore(str(db))
     try:
         assert reopened.authenticate("alice", "password123") is not None
-        assert reopened.schema_version() == 1
+        assert reopened.schema_version() == 2
     finally:
         reopened.close()
 
@@ -229,3 +229,191 @@ def test_auth_secret_file_persists_across_instances(tmp_path, monkeypatch):
         assert second.secret == (tmp_path / ".auth_secret").read_bytes().strip()
     finally:
         second.close()
+
+
+def test_login_failures_lockout_and_unlock(tmp_path, monkeypatch):
+    import auth as auth_mod
+
+    store = UserStore(str(tmp_path / "users.sqlite"))
+    try:
+        user, _ = store.register("alice", "password123")
+        for _ in range(MAX_LOGIN_FAILURES - 1):
+            assert store.authenticate("alice", "bad-password") is None
+            assert store.login_lock_remaining("alice") == 0
+        # 第 MAX_LOGIN_FAILURES 次失败触发锁定
+        assert store.authenticate("alice", "bad-password") is None
+        assert store.login_lock_remaining("alice") > 0
+        assert store.authenticate("alice", "password123") is None
+        # 锁定过期后可再次登录并清零计数
+        real_now = auth_mod.time.time
+        monkeypatch.setattr(auth_mod.time, "time", lambda: real_now() + 3600)
+        assert store.authenticate("alice", "password123")["id"] == user["id"]
+        assert store.login_lock_remaining("alice") == 0
+    finally:
+        store.close()
+
+
+def test_rate_limiter_window():
+    limiter = RateLimiter(2, 10)
+    assert limiter.allow("a", now=100.0) is True
+    assert limiter.allow("a", now=101.0) is True
+    assert limiter.allow("a", now=102.0) is False
+    assert limiter.allow("b", now=102.0) is True
+    assert limiter.allow("a", now=111.0) is True
+    limiter.reset()
+    assert limiter.allow("a", now=111.0) is True
+
+
+def test_password_change_reset_role_and_delete(tmp_path):
+    store = UserStore(str(tmp_path / "users.sqlite"))
+    try:
+        admin, _ = store.register("alice", "password123")
+        bob, _ = store.register("bob", "password456")
+        old_token = store.issue_token(bob)
+        try:
+            store.change_password(bob["id"], "wrong-old", "newpass123")
+            raise AssertionError("应拒绝错误的当前密码")
+        except ValueError as exc:
+            assert "当前密码" in str(exc)
+        updated = store.change_password(bob["id"], "password456", "newpass123")
+        assert updated["token_version"] == bob["token_version"] + 1
+        assert store.verify_token(old_token) is None
+        assert store.authenticate("bob", "password456") is None
+        assert store.authenticate("bob", "newpass123")["id"] == bob["id"]
+
+        reset_user, temp_pwd = store.reset_password(bob["id"])
+        assert len(temp_pwd) >= 8
+        assert store.verify_token(store.issue_token(reset_user)) is not None
+        assert store.authenticate("bob", temp_pwd)["id"] == bob["id"]
+
+        # 最后一个管理员不能降级或删除
+        try:
+            store.set_role(admin["id"], "user")
+            raise AssertionError("应拒绝降级最后一个管理员")
+        except ValueError as exc:
+            assert "最后一个管理员" in str(exc)
+        try:
+            store.delete_user(admin["id"])
+            raise AssertionError("应拒绝删除最后一个管理员")
+        except ValueError as exc:
+            assert "最后一个管理员" in str(exc)
+        promoted = store.set_role(bob["id"], "admin")
+        assert promoted["role"] == "admin"
+        assert store.delete_user(admin["id"]) is True
+        assert store.get_user(admin["id"]) is None
+    finally:
+        store.close()
+
+
+def test_api_lockout_change_password_and_admin(secure_client):
+    c = secure_client
+    admin_token, admin = _register(c, "alice")
+    ha = {"Authorization": f"Bearer {admin_token}"}
+    c.post("/auth/logout", headers=ha)
+
+    # 连续失败触发锁定（第 5 次返回 429，之后正确密码也被拒）
+    for i in range(MAX_LOGIN_FAILURES - 1):
+        r = c.post("/auth/login", json={"username": "alice", "password": "wrong-pass"})
+        assert r.status_code == 401, (i, r.text)
+    r5 = c.post("/auth/login", json={"username": "alice", "password": "wrong-pass"})
+    assert r5.status_code == 429 and "Retry-After" in r5.headers
+    r_ok = c.post("/auth/login", json={"username": "alice", "password": "password123"})
+    assert r_ok.status_code == 429
+
+    # 解锁测试用独立用户，避免等待锁定期
+    bob_token, bob = _register(c, "bob")
+    hb = {"Authorization": f"Bearer {bob_token}"}
+    assert c.get("/admin/users", headers=hb).status_code == 403
+    assert c.post("/auth/password", json={"old_password": "bad", "new_password": "newpass123"}, headers=hb).status_code == 400
+    changed = c.post(
+        "/auth/password",
+        json={"old_password": "password123", "new_password": "newpass123"},
+        headers=hb,
+    )
+    assert changed.status_code == 200
+    new_token = changed.json()["token"]
+    assert c.get("/auth/me", headers=hb).status_code == 401  # 旧令牌已吊销
+    hb2 = {"Authorization": f"Bearer {new_token}"}
+    assert c.get("/auth/me", headers=hb2).json()["username"] == "bob"
+    assert c.post("/auth/login", json={"username": "bob", "password": "password123"}).status_code == 401
+    assert c.post("/auth/login", json={"username": "bob", "password": "newpass123"}).status_code == 200
+
+    # 另一个管理员登录后执行用户管理
+    # 直接通过 store 创建新管理员避免受 alice 锁定影响
+    app_mod.users.set_role(admin["id"], "admin")
+    carol, _ = app_mod.users.register("carol", "password789", role="admin")
+    c.cookies.clear()
+    login_admin = c.post("/auth/login", json={"username": "carol", "password": "password789"})
+    assert login_admin.status_code == 200
+    hc = {"Authorization": f"Bearer {login_admin.json()['token']}"}
+    users_list = c.get("/admin/users", headers=hc).json()["users"]
+    assert {u["username"] for u in users_list} == {"alice", "bob", "carol"}
+
+    created = c.post("/admin/users", json={"username": "dave", "password": "password000", "role": "user"}, headers=hc)
+    assert created.status_code == 201
+    dave = created.json()
+    assert c.post("/admin/users", json={"username": "dave", "password": "password000"}, headers=hc).status_code == 409
+    promoted = c.patch(f"/admin/users/{dave['id']}/role", json={"role": "admin"}, headers=hc)
+    assert promoted.status_code == 200 and promoted.json()["role"] == "admin"
+    assert c.patch(f"/admin/users/{dave['id']}/role", json={"role": "owner"}, headers=hc).status_code == 422
+    reset = c.post(f"/admin/users/{dave['id']}/reset-password", json={}, headers=hc)
+    assert reset.status_code == 200 and len(reset.json()["password"]) >= 8
+    assert c.post("/auth/login", json={"username": "dave", "password": reset.json()["password"]}).status_code == 200
+    assert c.delete(f"/admin/users/{carol['id']}", headers=hc).status_code == 400  # 不能删除自己
+    assert c.delete(f"/admin/users/{dave['id']}", headers=hc).status_code == 204
+    assert c.get("/admin/users", headers={"Authorization": "Bearer bad"}).status_code == 401
+
+
+def test_user_store_migrates_v1_schema(tmp_path):
+    import sqlite3
+
+    from auth import hash_password
+
+    db_path = tmp_path / "legacy_users.sqlite"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE schema_meta (component TEXT PRIMARY KEY, version INTEGER NOT NULL)"
+    )
+    conn.execute("INSERT INTO schema_meta VALUES ('user_store', 1)")
+    conn.execute(
+        "CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, "
+        "password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user', created_at TEXT NOT NULL)"
+    )
+    conn.execute(
+        "INSERT INTO users VALUES ('u1', 'legacy', ?, 'admin', '2026-12-18T00:00:00+00:00')",
+        (hash_password("password123"),),
+    )
+    conn.commit()
+    conn.close()
+    store = UserStore(str(db_path))
+    try:
+        assert store.schema_version() == 2
+        user = store.authenticate("legacy", "password123")
+        assert user is not None and user["token_version"] == 0
+        token = store.issue_token(user)
+        assert store.verify_token(token)["id"] == "u1"
+    finally:
+        store.close()
+
+
+def test_admin_delete_user_cascades_documents_and_sessions(secure_client):
+    c = secure_client
+    admin_token, admin = _register(c, "root")
+    ha = {"Authorization": f"Bearer {admin_token}"}
+    dave_token, dave = _register(c, "dave")
+    hd = {"Authorization": f"Bearer {dave_token}"}
+    pdf = make_pdf("CT-001 dave doc")
+    upload = c.post("/documents", files={"file": ("dave.pdf", pdf, "application/pdf")}, headers=hd)
+    assert upload.status_code == 201
+    doc_id = upload.json()["id"]
+    sess = c.post("/sessions", headers=hd).json()
+    assert app_mod.retriever.store.get_document(doc_id, owner_id=dave["id"]) is not None
+
+    assert c.delete(f"/admin/users/{admin['id']}", headers=ha).status_code == 400
+    assert c.delete(f"/admin/users/{dave['id']}", headers=ha).status_code == 204
+    assert app_mod.retriever.store.get_document(doc_id, owner_id=dave["id"]) is None
+    assert app_mod.retriever.store.list_documents(owner_id=dave["id"]) == []
+    assert app_mod.conversations.list_sessions(owner_id=dave["id"]) == []
+    assert c.get("/auth/me", headers=hd).status_code == 401
+    assert c.get(f"/sessions/{sess['id']}/messages", headers=hd).status_code == 401
+    assert any(u["id"] == admin["id"] for u in app_mod.users.list_users())

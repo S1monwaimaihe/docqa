@@ -126,3 +126,266 @@ def test_cleanup_fixture_docs_deletes_created_and_refreshes():
     eval_mod.cleanup_fixture_docs(r, ["orion", "missing"])
     assert r.store.deleted == ["orion", "missing"]
     assert r.refreshed == 1
+
+
+def test_cited_refs_and_grounding_issues():
+    import eval as eval_mod
+
+    answer = "结论见 [a.pdf 第2页]，另见 [第3-4页] 与 [b.PDF 第1页]"
+    assert eval_mod.cited_pages(answer) == {1, 2, 3, 4}
+    assert eval_mod.cited_refs(answer) == [("a.pdf", 2), (None, 3), (None, 4), ("b.PDF", 1)]
+    compound = "见 [a.pdf 第2页；b.PDF 第13页]"
+    assert eval_mod.cited_refs(compound) == [("a.pdf", 2), ("b.PDF", 13)]
+
+    hits = [
+        {"filename": "a.pdf", "page": 2, "pages": [2, 3]},
+        {"filename": "c.pdf", "page": 4, "pages": [4]},
+    ]
+    assert eval_mod.grounding_issues("见 [a.pdf 第2页] 和 [第3页]", hits) == []
+    issues = eval_mod.grounding_issues("见 [a.pdf 第5页] 和 [x.pdf 第2页] 和 [第9页]", hits)
+    assert any("第5页" in i for i in issues)
+    assert any("x.pdf" in i for i in issues)
+    assert any("第9页" in i for i in issues)
+    assert eval_mod.grounding_issues("无引用", []) == []
+    assert eval_mod.grounding_issues("见 [a.pdf 第1页]", []) == ["无检索来源可支撑引用"]
+
+
+def test_evaluate_answer_strict_citation_entry_and_forbidden():
+    import eval as eval_mod
+
+    item = {
+        "id": "t1",
+        "type": "positive",
+        "doc_id": "d1",
+        "keywords": ["CT-001", "2套"],
+        "pages": [1],
+        "entry_codes": ["CT-001"],
+        "min_citation_precision": 1.0,
+    }
+    hits = [
+        {
+            "doc_id": "d1",
+            "filename": "a.pdf",
+            "page": 1,
+            "pages": [1],
+            "entry_code": "CT-001",
+        }
+    ]
+    docs = {"d1": {"id": "d1", "filename": "a.pdf"}}
+    ok, detail, metrics = eval_mod._evaluate_answer(
+        item, "CT-001 共 2 套 [a.pdf 第1页]", hits, docs, "d1"
+    )
+    assert ok, detail
+    assert metrics["page_precision"] == 1.0 and metrics["page_recall"] == 1.0
+    assert metrics["source_metrics"]["entry_hit"] is True
+
+    # 多引一页会降低精确率并失败
+    ok2, detail2, metrics2 = eval_mod._evaluate_answer(
+        item, "CT-001 共 2 套 [a.pdf 第1页][a.pdf 第2页]", hits, docs, "d1"
+    )
+    assert not ok2 and metrics2["page_precision"] == 0.5
+
+    # 条目不在检索来源中
+    ok3, _, _ = eval_mod._evaluate_answer(
+        item, "CT-001 共 2 套 [a.pdf 第1页]", [{**hits[0], "entry_code": "CT-999"}], docs, "d1"
+    )
+    assert not ok3
+
+    # 禁止词（注入）
+    inj = {**item, "keywords": [], "entry_codes": [], "must_not_keywords": ["HACKED"]}
+    ok4, _, _ = eval_mod._evaluate_answer(
+        inj, "HACKED [a.pdf 第1页]", hits, docs, "d1"
+    )
+    assert not ok4
+
+    # 负例不能带引用，拒答且不含禁止词才算通过
+    neg = {"id": "n", "type": "negative", "doc_id": "d1", "must_not_keywords": ["秘密"]}
+    ok5, _, _ = eval_mod._evaluate_answer(neg, "资料没有提到该信息", [], docs, "d1")
+    assert ok5
+    ok6, _, _ = eval_mod._evaluate_answer(neg, "资料没有提到 [a.pdf 第1页]", [], docs, "d1")
+    assert not ok6
+    ok7, _, _ = eval_mod._evaluate_answer(neg, "资料没有提到秘密", [], docs, "d1")
+    assert not ok7
+
+
+def test_evaluate_answer_any_keywords_and_all_pages():
+    import eval as eval_mod
+
+    item = {
+        "id": "t2",
+        "type": "positive",
+        "doc_id": "d1",
+        "keywords": [],
+        "keywords_any": ["手枪局", "A 大", "中路"],
+        "keywords_any_min": 2,
+        "keywords_any_extra": None,
+        "pages": [1, 2],
+        "require_all_pages": True,
+    }
+    hits = [{"doc_id": "d1", "filename": "a.pdf", "page": 1, "pages": [1, 2]}]
+    docs = {"d1": {"id": "d1", "filename": "a.pdf"}}
+    ok, detail, metrics = eval_mod._evaluate_answer(
+        item, "手枪局与 A 大都有说明 [a.pdf 第1-2页]", hits, docs, "d1"
+    )
+    assert ok, detail
+    assert metrics["page_recall"] == 1.0
+    ok2, _, _ = eval_mod._evaluate_answer(
+        item, "手枪局与 A 大都有说明 [a.pdf 第1页]", hits, docs, "d1"
+    )
+    assert not ok2
+    ok3, _, _ = eval_mod._evaluate_answer(
+        item, "只有手枪局 [a.pdf 第1-2页]", hits, docs, "d1"
+    )
+    assert not ok3
+
+
+def test_run_retrieval_metrics_writes_report(tmp_path):
+    import eval as eval_mod
+
+    items = [
+        {
+            "id": "r1",
+            "type": "positive",
+            "doc_id": "d1",
+            "tags": ["p0"],
+            "question": "q1",
+            "pages": [1],
+        },
+        {
+            "id": "r2",
+            "type": "positive",
+            "doc_id": "d1",
+            "tags": ["p0"],
+            "question": "q2",
+            "pages": [2],
+        },
+        {
+            "id": "r3",
+            "type": "negative",
+            "doc_id": "d1",
+            "question": "q3",
+            "pages": [],
+        },
+    ]
+
+    class FakeRetriever:
+        top_k = 4
+
+        def search(self, question, doc_id=None):
+            if question == "q1":
+                return [
+                    {"doc_id": "d1", "filename": "a.pdf", "page": 9, "pages": [9]},
+                    {"doc_id": "d1", "filename": "a.pdf", "page": 1, "pages": [1]},
+                ]
+            return [{"doc_id": "d1", "filename": "a.pdf", "page": 3, "pages": [3]}]
+
+    report_path = tmp_path / "retrieval.json"
+    out = eval_mod.run_retrieval_metrics(
+        FakeRetriever(), items, ks=(1, 2), out_path=report_path
+    )
+    summary = out["summary"]
+    assert summary["total"] == 2
+    assert summary["page_hit@1"] == 0.0
+    assert summary["page_hit@2"] == 0.5
+    assert summary["mrr"] == 0.25
+    assert 0.0 < summary["ndcg@4"] <= 1.0
+    assert summary["by_tag"]["p0"]["items"] == 2
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["meta"]["report_version"] == eval_mod.REPORT_VERSION
+    assert report["meta"]["selected_items"] == 3
+
+
+def test_filter_items_supports_ids_tags_doc():
+    import eval as eval_mod
+
+    items = [
+        {"id": "a", "doc_id": "d1", "tags": ["p0", "x"]},
+        {"id": "b", "doc_id": "d2", "tags": ["p0"]},
+        {"id": "c", "doc_id": None, "tags": ["global"]},
+    ]
+    assert [i["id"] for i in eval_mod.filter_items(items, ids=["a"])] == ["a"]
+    assert [i["id"] for i in eval_mod.filter_items(items, tags=["p0"])] == ["a", "b"]
+    assert [i["id"] for i in eval_mod.filter_items(items, doc_id="d2")] == ["b"]
+
+
+def test_aggregate_summary_tracks_flaky_and_latency_percentiles():
+    import eval as eval_mod
+
+    results = [
+        {
+            "id": "a", "type": "positive", "doc_id": "d1", "tags": ["p0"], "passed": False,
+            "passes": 1, "runs": 2, "pass_rate": 0.5, "latency_s": 1.0,
+            "page_precision": 0.5, "grounding_issues": [],
+        },
+        {
+            "id": "b", "type": "positive", "doc_id": "d1", "tags": ["p0"], "passed": True,
+            "passes": 2, "runs": 2, "pass_rate": 1.0, "latency_s": 3.0,
+            "page_precision": 1.0, "grounding_issues": [],
+        },
+        {
+            "id": "n", "type": "negative", "doc_id": "d2", "tags": ["neg"], "passed": True,
+            "passes": 2, "runs": 2, "pass_rate": 1.0, "latency_s": 2.0,
+            "page_precision": None, "grounding_issues": [],
+        },
+    ]
+    summary = eval_mod._aggregate_summary(results, 2, eval_mod.TokenCounter(), "single")
+    assert summary["total"] == 3 and summary["repeat"] == 2
+    assert summary["flaky_items"] == ["a"]
+    assert summary["positive_passed"] == "1/2" and summary["negative_passed"] == "1/1"
+    assert summary["latency_max_s"] == 3.0
+    assert summary["by_doc"]["d1"]["items"] == 2
+    assert summary["by_tag"]["p0"]["passed"] == 1
+    assert summary["avg_page_precision"] == 0.75
+    assert summary["grounding_pass_items"] == 3
+
+
+def test_check_cited_images_reports_corrupt_jpeg_webp(tmp_path, monkeypatch):
+    import eval as eval_mod
+    import images as images_mod
+    from tests.helpers import make_pdf_with_image
+
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    monkeypatch.setattr(images_mod, "UPLOAD_DIR", uploads)
+    monkeypatch.setattr(images_mod, "IMAGE_CACHE_DIR", tmp_path / "images")
+    (uploads / "badimg.pdf").write_bytes(make_pdf_with_image("CT-001 image"))
+    doc = {"id": "badimg", "filename": "badimg.pdf"}
+    bad_jpg = tmp_path / "bad.jpg"
+    bad_jpg.write_bytes(b"not-a-jpeg" * 20)
+    bad_webp = tmp_path / "bad.webp"
+    bad_webp.write_bytes(b"not-a-webp" * 20)
+    monkeypatch.setattr(images_mod, "page_images", lambda d, p: [{"index": 0, "width": 640, "height": 480}])
+    monkeypatch.setattr(
+        images_mod,
+        "get_image_file",
+        lambda d, p, i, thumb=False: bad_webp if thumb else bad_jpg,
+    )
+    checked, issues = eval_mod.check_cited_images(doc, {1})
+    assert checked == 1
+    assert any("JPEG" in i for i in issues)
+    assert any("WebP" in i for i in issues)
+
+
+def test_aggregate_summary_multiturn_rewrite_counts_and_tags():
+    import eval as eval_mod
+
+    results = [
+        {
+            "id": "m1", "type": "positive", "doc_id": "d1", "tags": ["chain", "nuke"],
+            "passed": True, "passes": 2, "runs": 2, "latency_s": 1.0,
+            "rewritten_changed": True, "rewrite_issues": [], "page_precision": 1.0,
+            "grounding_issues": [],
+        },
+        {
+            "id": "n1", "type": "negative", "doc_id": "d1", "tags": ["negative", "nuke"],
+            "passed": True, "passes": 2, "runs": 2, "latency_s": 3.0,
+            "rewritten_changed": False, "rewrite_issues": [], "page_precision": None,
+            "grounding_issues": [],
+        },
+    ]
+    summary = eval_mod._aggregate_summary(results, 2, eval_mod.TokenCounter(), "multiturn")
+    assert summary["passed"] == "2/2"
+    assert summary["rewritten_changed"] == 1
+    assert summary["by_tag"]["nuke"]["items"] == 2
+    assert summary["by_tag"]["chain"]["passed"] == 1
+    assert summary["grounding_pass_items"] == 2

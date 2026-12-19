@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from auth import TOKEN_TTL_SECONDS, UserStore
+from auth import TOKEN_TTL_SECONDS, RateLimiter, UserStore
 from config import settings
 from conversation import ConversationStore
 from entries import entry_schema_current
@@ -37,6 +37,8 @@ upload_watcher: UploadWatcher | None = None
 upload_lock = threading.Lock()
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 COOKIE_NAME = "docqa_token"
+login_limiter = RateLimiter(20, 60)
+register_limiter = RateLimiter(20, 60)
 
 
 def _metrics_db_path() -> str:
@@ -51,6 +53,8 @@ def _metrics_db_path() -> str:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global retriever, conversations, users, upload_watcher
+    login_limiter.reset()
+    register_limiter.reset()
     metrics.attach_shared(_metrics_db_path())
     retriever = Retriever()
     conversations = ConversationStore()
@@ -148,6 +152,34 @@ class UserOut(BaseModel):
 class AuthResponse(BaseModel):
     token: str
     user: UserOut
+
+
+class PasswordChangeRequest(BaseModel):
+    old_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=1, max_length=128)
+
+
+class AdminUserCreate(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
+    role: str = Field(default="user", pattern="^(admin|user)$")
+
+
+class AdminRoleUpdate(BaseModel):
+    role: str = Field(pattern="^(admin|user)$")
+
+
+class AdminPasswordReset(BaseModel):
+    new_password: str | None = Field(default=None, max_length=128)
+
+
+class AdminUserList(BaseModel):
+    users: list[UserOut]
+
+
+class AdminPasswordResetOut(BaseModel):
+    user: UserOut
+    password: str
 
 
 class Source(BaseModel):
@@ -264,6 +296,10 @@ def _require_users() -> UserStore:
     return users
 
 
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client is not None else "unknown"
+
+
 def _request_token(request: Request) -> str:
     auth = request.headers.get("Authorization", "")
     if auth.lower().startswith("bearer "):
@@ -287,6 +323,12 @@ def _current_user(request: Request) -> dict:
             headers={"WWW-Authenticate": "Bearer"},
         )
     request.state.user_id = user["id"]
+    return user
+
+
+def _require_admin(user: dict = Depends(_current_user)) -> dict:
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="需要管理员权限")
     return user
 
 
@@ -368,7 +410,9 @@ def get_metrics() -> PlainTextResponse:
 
 
 @app.post("/auth/register", status_code=201, response_model=AuthResponse)
-def auth_register(req: AuthRequest, response: Response) -> AuthResponse:
+def auth_register(req: AuthRequest, request: Request, response: Response) -> AuthResponse:
+    if not register_limiter.allow(f"register:{_client_ip(request)}"):
+        raise HTTPException(status_code=429, detail="请求过于频繁，请稍后再试")
     store = _require_users()
     if not settings.allow_registration and store.count_users() > 0:
         raise HTTPException(status_code=403, detail="当前已关闭新用户注册")
@@ -391,15 +435,37 @@ def auth_register(req: AuthRequest, response: Response) -> AuthResponse:
 
 
 @app.post("/auth/login", response_model=AuthResponse)
-def auth_login(req: AuthRequest, response: Response) -> AuthResponse:
-    user = _require_users().authenticate(req.username, req.password)
+def auth_login(req: AuthRequest, request: Request, response: Response) -> AuthResponse:
+    if not login_limiter.allow(f"login:{_client_ip(request)}"):
+        raise HTTPException(status_code=429, detail="请求过于频繁，请稍后再试")
+    store = _require_users()
+    remaining = store.login_lock_remaining(req.username)
+    if remaining > 0:
+        raise HTTPException(
+            status_code=429,
+            detail=f"登录失败次数过多，请 {remaining} 秒后再试",
+            headers={"Retry-After": str(remaining)},
+        )
+    user = store.authenticate(req.username, req.password)
     if user is None:
+        remaining = store.login_lock_remaining(req.username)
+        if remaining > 0:
+            raise HTTPException(
+                status_code=429,
+                detail=f"登录失败次数过多，请 {remaining} 秒后再试",
+                headers={"Retry-After": str(remaining)},
+            )
         raise HTTPException(status_code=401, detail="用户名或密码错误")
     return _auth_response(response, user)
 
 
 @app.post("/auth/logout")
-def auth_logout(response: Response) -> dict:
+def auth_logout(request: Request, response: Response) -> dict:
+    token = _request_token(request)
+    if token and users is not None:
+        user = users.verify_token(token)
+        if user is not None:
+            users.revoke_tokens(user["id"])
     response.delete_cookie(COOKIE_NAME, path="/")
     return {"ok": True}
 
@@ -407,6 +473,93 @@ def auth_logout(response: Response) -> dict:
 @app.get("/auth/me", response_model=UserOut)
 def auth_me(user: dict = Depends(_current_user)) -> UserOut:
     return UserOut(**user)
+
+
+@app.post("/auth/password", response_model=AuthResponse)
+def auth_change_password(
+    req: PasswordChangeRequest,
+    response: Response,
+    user: dict = Depends(_current_user),
+) -> AuthResponse:
+    try:
+        updated = _require_users().change_password(user["id"], req.old_password, req.new_password)
+    except ValueError as exc:
+        message = str(exc)
+        raise HTTPException(status_code=400, detail=message) from exc
+    return _auth_response(response, updated)
+
+
+@app.get("/admin/users", response_model=AdminUserList)
+def admin_list_users(admin: dict = Depends(_require_admin)) -> AdminUserList:
+    del admin
+    return AdminUserList(users=[UserOut(**u) for u in _require_users().list_users()])
+
+
+@app.post("/admin/users", status_code=201, response_model=UserOut)
+def admin_create_user(req: AdminUserCreate, admin: dict = Depends(_require_admin)) -> UserOut:
+    del admin
+    try:
+        user, _ = _require_users().register(req.username, req.password, role=req.role)
+    except ValueError as exc:
+        message = str(exc)
+        raise HTTPException(status_code=409 if "已存在" in message else 400, detail=message) from exc
+    return UserOut(**user)
+
+
+@app.patch("/admin/users/{user_id}/role", response_model=UserOut)
+def admin_update_role(
+    user_id: str,
+    req: AdminRoleUpdate,
+    admin: dict = Depends(_require_admin),
+) -> UserOut:
+    del admin
+    try:
+        updated = _require_users().set_role(user_id, req.role)
+    except ValueError as exc:
+        message = str(exc)
+        raise HTTPException(status_code=404 if "不存在" in message else 400, detail=message) from exc
+    return UserOut(**updated)
+
+
+@app.post("/admin/users/{user_id}/reset-password", response_model=AdminPasswordResetOut)
+def admin_reset_password(
+    user_id: str,
+    req: AdminPasswordReset,
+    admin: dict = Depends(_require_admin),
+) -> AdminPasswordResetOut:
+    del admin
+    try:
+        updated, password = _require_users().reset_password(user_id, req.new_password)
+    except ValueError as exc:
+        message = str(exc)
+        raise HTTPException(status_code=404 if "用户不存在" in message else 400, detail=message) from exc
+    return AdminPasswordResetOut(user=UserOut(**updated), password=password)
+
+
+@app.delete("/admin/users/{user_id}", status_code=204)
+def admin_delete_user(user_id: str, admin: dict = Depends(_require_admin)) -> Response:
+    if user_id == admin["id"]:
+        raise HTTPException(status_code=400, detail="不能删除当前登录账号")
+    store = _require_users()
+    try:
+        store.delete_user(user_id)
+    except ValueError as exc:
+        message = str(exc)
+        raise HTTPException(status_code=404 if "不存在" in message else 400, detail=message) from exc
+    rt = retriever
+    if rt is not None and getattr(rt, "store", None) is not None:
+        with upload_lock:
+            docs = rt.store.list_documents(owner_id=user_id)
+            for doc in docs:
+                rt.store.delete_document(doc["id"], user_id)
+                (UPLOAD_DIR / f"{doc['id']}.pdf").unlink(missing_ok=True)
+                remove_document_images(doc["id"])
+            if docs:
+                rt.refresh()
+    if conversations is not None:
+        for sess in conversations.list_sessions(owner_id=user_id):
+            conversations.delete_session(sess["id"], user_id)
+    return Response(status_code=204)
 
 
 @app.get("/documents", response_model=DocumentList)

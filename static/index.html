@@ -107,6 +107,12 @@
   .dialog-input:focus { border-color: #2563eb; }
   .dialog-error { color: #b91c1c; font-size: 12px; margin-top: 6px; }
   .dialog-error.hidden { display: none; }
+  .admin-form { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  .admin-form input, .admin-form select { padding: 8px 10px; font-size: 13px; border: 1px solid #d1d5db; border-radius: 8px; outline: none; }
+  .admin-form input:focus, .admin-form select:focus { border-color: #2563eb; }
+  .admin-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0; border-bottom: 1px solid #e5e7eb; flex-wrap: wrap; }
+  .admin-row .admin-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .admin-note { color: #166534; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 8px; padding: 8px 10px; margin: 8px 0; font-size: 13px; word-break: break-all; }
   .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
   .ghost-btn.confirm-primary { background: #2563eb; border-color: #2563eb; color: #fff; }
   .ghost-btn.confirm-primary:hover { background: #1d4ed8; color: #fff; }
@@ -127,6 +133,7 @@
   .load-earlier { align-self: center; margin: 4px auto 8px; font-size: 12px; padding: 5px 10px; }
   .topbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
   .user-bar { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #6b7280; flex-wrap: wrap; justify-content: flex-end; }
+  #admin-users-btn[hidden] { display: none; }
   .auth-screen { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
   .auth-screen.hidden { display: none; }
   .auth-card { width: min(380px, 100%); background: #fff; border: 1px solid #e5e7eb; border-radius: 14px; padding: 22px 22px 18px; box-shadow: 0 10px 30px rgba(0,0,0,.06); }
@@ -167,6 +174,8 @@
     </div>
     <div class="user-bar">
       <span id="user-label"></span>
+      <button id="password-btn" class="ghost-btn" type="button">修改密码</button>
+      <button id="admin-users-btn" class="ghost-btn" type="button" hidden>用户管理</button>
       <button id="logout-btn" class="ghost-btn" type="button">退出登录</button>
     </div>
   </div>
@@ -1357,7 +1366,10 @@ const authTitle = document.getElementById("auth-title");
 const authDesc = document.getElementById("auth-desc");
 const userLabel = document.getElementById("user-label");
 const logoutBtn = document.getElementById("logout-btn");
+const passwordBtn = document.getElementById("password-btn");
+const adminUsersBtn = document.getElementById("admin-users-btn");
 let authMode = "login";
+let currentUser = null;
 let appBooted = false;
 
 function setAuthMode(mode) {
@@ -1381,9 +1393,11 @@ function showAuthScreen() {
 }
 
 function showApp(user) {
+  currentUser = user;
   authScreen.classList.add("hidden");
   appMain.hidden = false;
   userLabel.textContent = user.username + (user.role === "admin" ? "（管理员）" : "");
+  adminUsersBtn.hidden = user.role !== "admin";
   if (!appBooted) {
     appBooted = true;
     Promise.all([loadDocuments(), loadSessions()]).then(() => {
@@ -1419,6 +1433,194 @@ logoutBtn.addEventListener("click", async () => {
   try { await fetch("/auth/logout", { method: "POST" }); } catch (_) {}
   location.reload();
 });
+
+function openPasswordModal() {
+  imageGallery = null;
+  modalTitle.textContent = "修改密码";
+  modalBody.innerHTML = "";
+  modalReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const form = el("form", "admin-form");
+  form.style.flexDirection = "column";
+  form.style.alignItems = "stretch";
+  const oldInput = document.createElement("input");
+  oldInput.type = "password";
+  oldInput.className = "dialog-input";
+  oldInput.placeholder = "当前密码";
+  oldInput.autocomplete = "current-password";
+  const newInput = document.createElement("input");
+  newInput.type = "password";
+  newInput.className = "dialog-input";
+  newInput.placeholder = "新密码（至少 8 位）";
+  newInput.autocomplete = "new-password";
+  const err = el("div", "dialog-error hidden");
+  const submit = el("button", "ghost-btn confirm-primary", "保存新密码");
+  submit.type = "submit";
+  form.append(oldInput, newInput, err, submit);
+  modalBody.appendChild(form);
+  modal.classList.remove("hidden");
+  try { oldInput.focus(); } catch (_) {}
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    err.classList.add("hidden");
+    submit.disabled = true;
+    try {
+      const resp = await fetch("/auth/password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ old_password: oldInput.value, new_password: newInput.value }),
+      });
+      if (!resp.ok) throw new Error(await readError(resp));
+      closeModal(true);
+      location.reload();
+    } catch (ex) {
+      err.textContent = ex.message || "修改失败";
+      err.classList.remove("hidden");
+    } finally {
+      submit.disabled = false;
+    }
+  });
+}
+
+async function openAdminModal() {
+  imageGallery = null;
+  modalTitle.textContent = "用户管理";
+  modalBody.innerHTML = "";
+  modalReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  modal.classList.remove("hidden");
+  let note = null;
+  const createForm = el("form", "admin-form");
+  const uname = document.createElement("input");
+  uname.placeholder = "用户名";
+  uname.autocomplete = "off";
+  const pwd = document.createElement("input");
+  pwd.type = "password";
+  pwd.placeholder = "初始密码（至少 8 位）";
+  pwd.autocomplete = "new-password";
+  const roleSel = document.createElement("select");
+  for (const [val, label] of [["user", "普通用户"], ["admin", "管理员"]]) {
+    const opt = document.createElement("option");
+    opt.value = val; opt.textContent = label;
+    roleSel.appendChild(opt);
+  }
+  const createBtn = el("button", "ghost-btn confirm-primary", "创建用户");
+  createBtn.type = "submit";
+  createForm.append(uname, pwd, roleSel, createBtn);
+  modalBody.appendChild(createForm);
+  const noteBox = el("div", "admin-note");
+  noteBox.hidden = true;
+  modalBody.appendChild(noteBox);
+  const list = el("div");
+  modalBody.appendChild(list);
+  const showNote = (text) => { noteBox.textContent = text; noteBox.hidden = !text; };
+  note = showNote;
+
+  async function loadUsers() {
+    list.textContent = "加载中…";
+    try {
+      const resp = await fetch("/admin/users");
+      if (!resp.ok) throw new Error(await readError(resp));
+      renderUsers((await resp.json()).users);
+    } catch (ex) {
+      list.textContent = "加载失败：" + (ex.message || "未知错误");
+    }
+  }
+
+  function renderUsers(users) {
+    list.innerHTML = "";
+    for (const u of users) {
+      const row = el("div", "admin-row");
+      const info = el("div", "", u.username + " · " + (u.role === "admin" ? "管理员" : "普通用户"));
+      row.appendChild(info);
+      if (currentUser && u.id === currentUser.id) {
+        row.appendChild(el("span", "sub", "当前账号"));
+      } else {
+        const actions = el("div", "admin-actions");
+        const roleBtn = el("button", "ghost-btn", u.role === "admin" ? "设为普通用户" : "设为管理员");
+        roleBtn.type = "button";
+        roleBtn.addEventListener("click", async () => {
+          try {
+            const resp = await fetch("/admin/users/" + encodeURIComponent(u.id) + "/role", {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ role: u.role === "admin" ? "user" : "admin" }),
+            });
+            if (!resp.ok) throw new Error(await readError(resp));
+            showNote("");
+            await loadUsers();
+          } catch (ex) { showNote("操作失败：" + (ex.message || "")); }
+        });
+        const resetBtn = el("button", "ghost-btn", "重置密码");
+        resetBtn.type = "button";
+        resetBtn.addEventListener("click", async () => {
+          try {
+            const resp = await fetch("/admin/users/" + encodeURIComponent(u.id) + "/reset-password", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: "{}",
+            });
+            if (!resp.ok) throw new Error(await readError(resp));
+            const data = await resp.json();
+            showNote("已重置 " + u.username + " 的密码为：" + data.password + "（仅显示一次，请转交用户并提醒尽快修改）");
+          } catch (ex) { showNote("重置失败：" + (ex.message || "")); }
+        });
+        const delBtn = el("button", "ghost-btn danger", "删除");
+        delBtn.type = "button";
+        delBtn.addEventListener("click", async () => {
+          if (!window.confirm("确定删除用户 " + u.username + " 吗？其文档与会话也会被删除。")) return;
+          try {
+            const resp = await fetch("/admin/users/" + encodeURIComponent(u.id), { method: "DELETE" });
+            if (!resp.ok && resp.status !== 204) throw new Error(await readError(resp));
+            showNote("");
+            await loadUsers();
+          } catch (ex) { showNote("删除失败：" + (ex.message || "")); }
+        });
+        actions.append(roleBtn, resetBtn, delBtn);
+        row.appendChild(actions);
+      }
+      list.appendChild(row);
+    }
+  }
+
+  createForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    showNote("");
+    createBtn.disabled = true;
+    try {
+      const resp = await fetch("/admin/users", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: uname.value.trim(),
+          password: pwd.value,
+          role: roleSel.value,
+        }),
+      });
+      if (!resp.ok) throw new Error(await readError(resp));
+      uname.value = "";
+      pwd.value = "";
+      await loadUsers();
+    } catch (ex) {
+      showNote("创建失败：" + (ex.message || ""));
+    } finally {
+      createBtn.disabled = false;
+    }
+  });
+  await loadUsers();
+}
+
+passwordBtn.addEventListener("click", openPasswordModal);
+adminUsersBtn.addEventListener("click", openAdminModal);
+
+const nativeFetch = window.fetch.bind(window);
+window.fetch = async (...args) => {
+  const resp = await nativeFetch(...args);
+  const rawUrl = typeof args[0] === "string" ? args[0] : (args[0] && args[0].url) || "";
+  if (resp.status === 401 && !rawUrl.startsWith("/auth/") && !appMain.hidden) {
+    showAuthScreen();
+    authError.textContent = "登录已过期，请重新登录";
+  }
+  return resp;
+};
 
 async function initAuth() {
   try {

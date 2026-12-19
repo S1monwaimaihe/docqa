@@ -76,6 +76,7 @@ files = [
     "store.py",
     "watcher.py",
     "scripts/backup.py",
+    "scripts/dedupe_uploads.py",
     "scripts/prune_images.py",
     "scripts/restore.py",
 ]

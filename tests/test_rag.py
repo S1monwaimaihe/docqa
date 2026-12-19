@@ -335,3 +335,15 @@ def test_explicit_document_mentions_restrict_retrieval():
     # 未点名文档时不做文档限制
     general = r.search("CT-001 手枪局")
     assert len(general) == 3
+
+
+def test_quoted_phrase_returns_exact_entry():
+    hits = [
+        make_hit("p1", 1, "BOSHGG / CS2 TACTICAL LIBRARY\nNuke 核子危机", 1.0, kind="cover"),
+        make_hit("p2", 7, "CT-001 手枪局 / 黑豹 重铁板-311", 0.2, kind="entry", codes=["CT-001"], entry_code="CT-001"),
+        make_hit("p3", 8, "CT-002 手枪局 / Mouz A防Rush&重铁板-32", 0.4, kind="entry", codes=["CT-002"]),
+    ]
+    r = make_retriever(hits, top_k=2)
+    got = r.search("哪张地图的 CT-001 是「黑豹 重铁板-311」？")
+    assert got[0]["page"] == 7
+    assert got[0]["entry_code"] == "CT-001"

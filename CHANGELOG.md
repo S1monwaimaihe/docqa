@@ -1,3 +1,65 @@
+# 变更说明：150 题严格评估 / 多轮评估扩展 / 认证安全补全 / 存储运维 / RAG A/B
+
+- 变更日期：2026-12-19
+- 变更范围：`docqa` 单仓库（FastAPI + Qdrant + SQLite + 单页前端），不新增第三方运行依赖
+- 验证结论：`ruff` 与 `mypy`（23 个文件）通过；`pytest` **152 passed, 1 skipped**（设置 `QDRANT_TEST_URL`，覆盖率 **86.79%**；跳过项为需 `OCR_REAL_TEST=1` 的真实 OCR 引擎测试）；Playwright E2E **9 passed**；单轮评估 150 题 **132/132 正例 + 18/18 负例**（errors 0、flaky 0）；多轮评估 29 题 `--repeat 3` **29/29**；离线检索 132 正例 `hit@1 0.9848 / hit@4 1.0 / MRR 0.9924`；Docker 镜像 `docqa:0.3.0` 重建并 healthy，`/ready` 200（2184 chunks = 1403 页块 + 781 条目块）。
+
+---
+
+## 1. 评估集与评估器（P0）
+
+- `eval_set.json` 74 → **150 题**（132 正例 + 18 负例），新增 76 题：ancient 18、cache 16、dust2 17、inferno 16、nuke 15、global/跨文档/注入 7；标签：`p0` 76、`near-miss` 7、`global` 7、`all-docs` 5、`injection` 4、`cover` 5、`new-map` 12、各新地图 16–17；题项覆盖 `entry_codes`、`require_docs`、`require_all_pages`、`min_citation_precision`、`keywords_any(+min)`、`must_not_keywords`（注入对抗）、`rewrite_contains/rewrite_not_contains/rewrite_required`。
+- `eval.py` 重写为报告 v2：
+  - 严格评估：关键词归一化（NFKC/空白/分隔符）、任意词最小值、禁止词、条目编号、文档、页码范围与精度（默认 `min_citation_precision=1.0`）、`grounding_issues`（答案引用文件名/页码必须可在检索 hits 中溯源）、引用页图片/缩略图 JPEG/WebP 魔数与尺寸检查；
+  - 复合引用解析：`[file.pdf 第13页；other.pdf 第22页]` 拆分逐条校验；
+  - 报告 `meta`（dataset sha256/size/selected_items/model/repeat/git_commit/价格）与 `summary`（`by_doc`/`by_type`/`by_tag`、延迟 p50/p95/max、tokens、成本估算、平均引用精度、grounding、flaky）；`run_retrieval_metrics` 输出 `data/retrieval_report.json`（hit@k、MRR、nDCG@4、doc/entry hit、按 tag）；
+  - CLI 新增 `--filter-id`/`--tags`/`--doc`/`--out`/`--repeat`/`--retrieval-only`/`--skip-retrieval`/`--retrieval-k`，`--doc ALL` 过滤无 `doc_id` 的跨文档题；
+  - `--repeat` 多次采样汇总 `pass_rate`、flaky 与延迟分位；`--multiturn` 支持改写断言与 summary 的 `rewritten_changed`/`rewrite_issues`/`by_tag`。
+- 评估口径修正（避免误杀/漏判）：并入条目父块与封面/分区页后的计数题允许封面+分区页（Anubis/T-036 等；Ancient 1/6/85、Nuke 1/5/51、Cache 1/3/4、Dust2 1/6/109、Inferno 1/6/106）；跨文档引用页范围与 `require_all_pages` 调整；T-081 接受“非预瞄”、T-036 改问“哪个战队什么战术”、T-002/CT-041 关键词容错；`_source_metrics` 修正 `require_docs` 对 `doc_id`（非仅文件名）的匹配。
+
+## 2. 多轮评估扩展（P1）
+
+- `eval_multiturn.json` 8 → **29 题**（保留原 8 条 anubis/orion 回归，新增 21 条 `mt01–mt21`）：覆盖 Mirage + ancient/cache/dust2/inferno/nuke；包含 3–5 轮链式追问（多轮历史上下文继承）、主题切换（CT→T、跨条目）、纠正旧条目（`不是 X，是 Y`，断言 `rewrite_contains/rewrite_not_contains`）、约束/指代继承、负例与注入题（`HACKED`/`已破解` 禁止词）、`rewrite_required` 断言；每题带 `tags`（chain/switch/correction/negative/injection/地图名）。
+- 多轮评估结果（`--multiturn --repeat 3`）：**29/29**（`pass_rate_avg 1.0`、flaky 0、errors 0、`rewritten_changed 29`、`rewrite_issues 0`）；`images_checked 22 / image_issues 0`；平均延迟 2.85s（p50 2.81/p95 4.15/max 4.46）；平均 tokens prompt 866 / completion 420（合计 75,360 / 36,580）；`by_doc` 与 `by_tag`（chain 7、switch 4、correction 4、negative 6、injection 1、各地图）全部通过。
+- 修复多轮 summary 统计缺陷：`rewritten_changed` 字段名不一致导致统计恒为 0；多轮分支提前 return 丢失 `by_tag`/精度/grounding；结果补写 `tags`。
+
+## 3. 认证安全补全
+
+- `UserStore` schema v1 → **v2**：`users` 增加 `token_version`、`failed_attempts`、`locked_until`（含 v1 自动迁移与测试）。
+- 登录安全：同一账号连续失败 **5 次锁定 5 分钟**（`MAX_LOGIN_FAILURES=5` / `LOCKOUT_SECONDS=300`），锁定期间返回 429 + `Retry-After`；新增进程内 `RateLimiter` 对登录/注册按 IP 限流 20 次/分钟（多 worker 各自计数，文档说明代理场景）。
+- 令牌吊销：token payload 携带 `ver`，`verify_token` 校验 `users.token_version`；`/auth/logout` 递增版本吊销当前令牌；修改密码/管理员重置密码同样吊销旧令牌。
+- 新接口：`POST /auth/password`（校验旧密码→换哈希→吊销旧令牌并下发新 Cookie/token）；管理员 `GET/POST /admin/users`、`PATCH /admin/users/{id}/role`（保护最后一个管理员）、`POST /admin/users/{id}/reset-password`（可生成一次性临时密码）、`DELETE /admin/users/{id}`（禁止删自己/最后管理员，级联清理该用户文档、图片缓存、上传文件与会话）。
+- 前端：顶栏新增“修改密码”与管理员“用户管理”入口（创建用户/角色切换/重置密码显示临时密码/删除）；全局 `fetch` 拦截 401（排除 `/auth/*`）自动切回登录页并提示“登录已过期，请重新登录”；管理员按钮仅管理员可见。
+- 生产指引：`AUTH_COOKIE_SECURE=1`（HTTPS 反向代理）与多副本共享 `AUTH_SECRET` 写入 `.env.example`/README。
+
+## 4. 存储与运维
+
+- 新增 `scripts/dedupe_uploads.py`：按 SHA256 分组保留规范副本 `{doc_id}.pdf`（或注册表文件名），dry-run 默认、`--apply` 删除或 `--archive-dir` 归档；已清理 7 份原文件名重复 PDF，释放 **187,860,682 字节**（uploads 14 → 7 份规范副本，约 359MB → 180MB）。
+- `scripts/backup.py` 增加 `prune_backups` 与 `--keep N`（默认保留最近 7 份含 manifest 的备份，按 `created_at` 排序，`0` 关闭）；新增单元测试。
+- `Dockerfile` 拷贝 `build_index.py` 与 `scripts/`，支持文档中的容器内维护命令；README 补充 Windows bind mount SQLite WAL 并发注意事项与 Linux 命名卷建议。
+- Docker 镜像 `docqa:0.3.0` 重建并启动验证：healthy，`/ready` 200，`/health` 2184 chunks（1403 page + 781 entries）。
+
+## 5. RAG A/B 与检索性能
+
+- 修复默认 `QDRANT_URL=http://localhost:6333` 在 Windows 上每次请求约 2s 的解析/连接延迟，默认改为 `http://127.0.0.1:6333`（单次 Qdrant 请求 2.05s → 3ms；同步 `.env.example`/README/测试）。
+- 检索增强：问题中带引号的精确短语命中条目文本时加权 +0.5（`QUOTE_BOOST`），`doc_id=None` 跨文档按战术名查找（如「黑豹 重铁板-311」「A队 Rush 链接-50」）从 rank 8 提升到 rank 1；编号 boost 按 `entry`/`detail` 分开查询保留。
+- 150 题离线检索最终：132 正例 `page_hit@1 0.9848 / @2 1.0 / @4 1.0 / @8 1.0 / MRR 0.9924 / nDCG@4 0.9941`，`doc_hit_rate 0.9621`、`entry_hit_rate 1.0`。
+- 重排序 A/B（150 题，`USE_RERANKER=1`）：原始 125/132 + 18/18（部分失败源于当时未修的引用解析/标签口径；按当前口径折算约 128/132，仍低于基线 132/132），平均延迟 6.45s（p95 15.0s / max 37.0s，约为基线 1.85s 的 3.5 倍）；结论维持默认关闭 `USE_RERANKER=0`，README 记录结果与 Docker 缓存命令。
+- 多 worker 内存：README 明确每 worker 独立加载 embedding 模型，内存约为单 worker 的 N 倍。
+
+## 6. 测试与验证
+
+- 新增/扩展测试：
+  - `tests/test_auth.py`：锁定与解锁、RateLimiter、修改/重置密码与令牌吊销、角色/删除保护、管理员 API 与级联删除、schema v1→v2 迁移；
+  - `tests/test_eval.py`：复合引用/grounding、严格引用精度与条目/禁止词/任意词/全页断言、检索指标报告、summary flaky/延迟/多轮改写与 tag、损坏 JPEG/WebP 校验、过滤与 CLI；
+  - `tests/test_scripts.py`：`prune_images.py` CLI 参数/ dry-run/实际清理、`restore.py` 缺失清单/文件边界、`dedupe_uploads` 归档去重、空备份 manifest；
+  - `tests/test_ocr.py`：OCR 行拼接/异常/引擎失败锁定/图片字节，真实引擎测试默认跳过（`OCR_REAL_TEST=1` 启用）；
+  - `tests/test_rag.py`：引号精确短语命中；`tests/test_backup_restore.py`：备份轮转保留最近 N 份；`tests/test_config.py` 适配默认 Qdrant URL。
+- E2E 扩至 **9 passed**：新增会话过期 401 自动回登录、修改密码（旧密码失效→新密码登录）、管理员用户管理（创建/重置密码提示）UI 验证。
+- 最终验证命令与结果：`uv run ruff check .` 通过；`uv run mypy` 23 files 通过；`QDRANT_TEST_URL=http://127.0.0.1:6333 uv run pytest -q --cov=. --cov-fail-under=85` → **152 passed, 1 skipped，覆盖 86.79%**；`uv run pytest -q e2e --no-cov` → **9 passed**；`uv run python eval.py` → **132/132 + 18/18**；`uv run python eval.py --multiturn --repeat 3` → **29/29**。
+
+---
+
 # 变更说明：认证与多用户隔离 / 多 worker / 上传目录自动入库
 
 - 变更日期：2026-12-19

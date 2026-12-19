@@ -36,7 +36,7 @@ def test_settings_defaults(monkeypatch):
     ):
         monkeypatch.delenv(key, raising=False)
     s = Settings(_env_file=None, deepseek_api_key="test-key")
-    assert s.qdrant_url == "http://localhost:6333"
+    assert s.qdrant_url == "http://127.0.0.1:6333"
     assert s.qdrant_collection == "docqa_chunks"
     assert s.docqa_registry == "data/registry.sqlite"
     assert s.use_query_rewrite is True

@@ -1,3 +1,4 @@
+import json
 import sqlite3
 
 from scripts import backup as backup_mod
@@ -71,3 +72,18 @@ def test_backup_without_qdrant(tmp_path, monkeypatch):
     target = tmp_path / "restored2"
     result = restore_mod.restore_data(out, target, include_qdrant=False)
     assert result["sqlite_files"] == [] and result["uploads"] == 0
+
+
+def test_prune_backups_keeps_newest(tmp_path):
+    root = tmp_path / "backups"
+    for i in range(5):
+        d = root / f"b{i}"
+        d.mkdir(parents=True)
+        (d / "manifest.json").write_text(
+            json.dumps({"created_at": f"2026-12-19T0{i}:00:00+00:00"}), encoding="utf-8"
+        )
+    (root / "not-a-backup").mkdir()
+    removed = backup_mod.prune_backups(root, keep=2)
+    assert sorted(removed) == ["b0", "b1", "b2"]
+    assert sorted(p.name for p in root.iterdir()) == ["b3", "b4", "not-a-backup"]
+    assert backup_mod.prune_backups(root, keep=0) == []

@@ -2,6 +2,7 @@ import logging
 import math
 import re
 import threading
+import unicodedata
 from collections import Counter
 from contextlib import nullcontext
 
@@ -26,6 +27,16 @@ CATALOG_HINTS = (
 # 明确询问书名/封面/地图时，额外提升 cover 页排名（避免封面被长条目挤出 top-k）
 COVER_HINTS = ("标题", "这本", "战术库", "封面", "哪张地图", "什么地图")
 COVER_BOOST = 0.05
+# 问题中带引号的精确短语命中时加权（跨文档按战术名/别名查找）
+QUOTE_BOOST = 0.5
+QUOTE_RE = re.compile(r"[「『“\"]([^」』”\"]{2,40})[」』”\"]")
+
+
+def _compact(text: str) -> str:
+    norm = unicodedata.normalize("NFKC", text or "").lower()
+    return re.sub(r"[\s\-–—_,，/&]+", "", norm)
+
+
 # 混合检索：BM25（中文按二元组分词）+ 向量检索，RRF 融合
 TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+")
 BM25_K1 = 1.5
@@ -356,6 +367,30 @@ class Retriever:
             for cid in cover_ids:
                 dense_scores.setdefault(cid, 0.0)
                 fused[cid] = fused.get(cid, 0.0) + COVER_BOOST
+        quote_phrases = [_compact(m.group(1)) for m in QUOTE_RE.finditer(question)]
+        quote_phrases = [p for p in quote_phrases if len(p) >= 2]
+        if quote_phrases:
+            restrict_set = set(restrict_ids) if restrict_ids is not None else None
+            for i, chunk in enumerate(self.chunks):
+                if doc_id and chunk.get("doc_id") != doc_id:
+                    continue
+                if not doc_id and restrict_set is not None and chunk.get("doc_id") not in restrict_set:
+                    continue
+                if owner_id and chunk.get("owner_id") != owner_id:
+                    continue
+                kind = chunk.get("kind", "detail")
+                if include_kinds and kind not in include_kinds:
+                    continue
+                if exclude_kinds and kind in exclude_kinds:
+                    continue
+                if covered_page_chunk(chunk):
+                    continue
+                compact_text = _compact(chunk.get("text", ""))
+                hits = sum(1 for p in quote_phrases if p in compact_text)
+                if hits:
+                    cid = chunk["id"]
+                    dense_scores.setdefault(cid, 0.0)
+                    fused[cid] = fused.get(cid, 0.0) + QUOTE_BOOST * hits
         order = sorted(fused, key=lambda cid: (-fused[cid], -dense_scores.get(cid, -1e9)))
 
         def make_hit(

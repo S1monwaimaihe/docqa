@@ -24,8 +24,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-project
 
 # 2) 再拷贝运行所需代码（data/ 与 .env 不进镜像，运行期挂载/注入）
-COPY app.py auth.py config.py proclock.py constants.py conversation.py entries.py images.py ingest.py llm.py log.py metrics.py ocr.py rag.py rewrite.py store.py watcher.py ./
+COPY app.py auth.py config.py proclock.py constants.py conversation.py entries.py images.py ingest.py llm.py log.py metrics.py ocr.py rag.py rewrite.py store.py watcher.py build_index.py ./
 COPY static ./static
+COPY scripts ./scripts
 
 # 3) 非 root 用户运行；/app/data 留给索引文件挂载，/models 缓存 HF 模型
 RUN useradd -m appuser \

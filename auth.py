@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -24,10 +25,21 @@ PASSWORD_MIN = 8
 PASSWORD_MAX = 128
 PBKDF2_ITERATIONS = 210_000
 TOKEN_TTL_SECONDS = 7 * 24 * 3600
+MAX_LOGIN_FAILURES = 5
+LOCKOUT_SECONDS = 300
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def validate_password(password: str) -> str:
+    pwd = password or ""
+    if len(pwd) < PASSWORD_MIN:
+        raise ValueError(f"密码至少 {PASSWORD_MIN} 位")
+    if len(pwd) > PASSWORD_MAX:
+        raise ValueError(f"密码不能超过 {PASSWORD_MAX} 位")
+    return pwd
 
 
 def hash_password(password: str, *, iterations: int = PBKDF2_ITERATIONS) -> str:
@@ -104,7 +116,34 @@ def _row_user(row: sqlite3.Row) -> dict:
         "username": row["username"],
         "role": row["role"],
         "created_at": row["created_at"],
+        "token_version": int(row["token_version"]) if "token_version" in row.keys() else 0,
     }
+
+
+class RateLimiter:
+    """进程内滑动窗口限流（多 worker 时每进程独立计数，配合账号锁定兜底）。"""
+
+    def __init__(self, max_events: int, window_seconds: float) -> None:
+        self.max_events = max(1, int(max_events))
+        self.window_seconds = max(1.0, float(window_seconds))
+        self._events: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def allow(self, key: str, now: float | None = None) -> bool:
+        current = time.time() if now is None else now
+        cutoff = current - self.window_seconds
+        with self._lock:
+            events = [t for t in self._events.get(key, []) if t > cutoff]
+            if len(events) >= self.max_events:
+                self._events[key] = events
+                return False
+            events.append(current)
+            self._events[key] = events
+            return True
+
+    def reset(self) -> None:
+        with self._lock:
+            self._events.clear()
 
 
 class UserStore:
@@ -152,11 +191,35 @@ class UserStore:
                     username TEXT NOT NULL UNIQUE COLLATE NOCASE,
                     password_hash TEXT NOT NULL,
                     role TEXT NOT NULL DEFAULT 'user',
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    token_version INTEGER NOT NULL DEFAULT 0,
+                    failed_attempts INTEGER NOT NULL DEFAULT 0,
+                    locked_until REAL NOT NULL DEFAULT 0
                 )"""
             )
             self._db.execute(
-                "INSERT OR REPLACE INTO schema_meta(component, version) VALUES ('user_store', 1)"
+                "INSERT OR REPLACE INTO schema_meta(component, version) VALUES ('user_store', 2)"
+            )
+            self._db.commit()
+        elif version < 2:
+            cols = {
+                str(r["name"])
+                for r in self._db.execute("PRAGMA table_info(users)").fetchall()
+            }
+            if "token_version" not in cols:
+                self._db.execute(
+                    "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0"
+                )
+            if "failed_attempts" not in cols:
+                self._db.execute(
+                    "ALTER TABLE users ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0"
+                )
+            if "locked_until" not in cols:
+                self._db.execute(
+                    "ALTER TABLE users ADD COLUMN locked_until REAL NOT NULL DEFAULT 0"
+                )
+            self._db.execute(
+                "INSERT OR REPLACE INTO schema_meta(component, version) VALUES ('user_store', 2)"
             )
             self._db.commit()
 
@@ -198,11 +261,9 @@ class UserStore:
         name = (username or "").strip()
         if not USERNAME_RE.match(name):
             raise ValueError("用户名需为 3-32 位字母、数字、下划线、点或短横线")
-        pwd = password or ""
-        if len(pwd) < PASSWORD_MIN:
-            raise ValueError(f"密码至少 {PASSWORD_MIN} 位")
-        if len(pwd) > PASSWORD_MAX:
-            raise ValueError(f"密码不能超过 {PASSWORD_MAX} 位")
+        if role is not None and role not in ("admin", "user"):
+            raise ValueError("角色只能是 admin 或 user")
+        pwd = validate_password(password)
         user_id = "u" + uuid.uuid4().hex[:12]
         first = False
         with self._lock:
@@ -226,25 +287,61 @@ class UserStore:
             raise RuntimeError("创建用户后读取失败")
         return user, first
 
-    def authenticate(self, username: str, password: str) -> dict | None:
+    def login_lock_remaining(self, username: str) -> int:
         name = (username or "").strip()
         with self._lock:
-            row = self._db.execute("SELECT * FROM users WHERE username = ?", (name,)).fetchone()
+            row = self._db.execute(
+                "SELECT locked_until FROM users WHERE username = ?", (name,)
+            ).fetchone()
         if row is None:
-            # 仍做一次哈希，降低按用户名探测的时序差异
-            verify_password(password or "", hash_password("dummy-password", iterations=1000))
-            return None
-        if not verify_password(password or "", row["password_hash"]):
-            return None
+            return 0
+        remaining = float(row["locked_until"] or 0) - time.time()
+        return max(0, math.ceil(remaining))
+
+    def authenticate(self, username: str, password: str) -> dict | None:
+        name = (username or "").strip()
+        now = time.time()
+        with self._lock:
+            row = self._db.execute("SELECT * FROM users WHERE username = ?", (name,)).fetchone()
+            if row is None:
+                # 仍做一次哈希，降低按用户名探测的时序差异
+                verify_password(password or "", hash_password("dummy-password", iterations=1000))
+                return None
+            if float(row["locked_until"] or 0) > now:
+                return None
+            if not verify_password(password or "", row["password_hash"]):
+                failed = int(row["failed_attempts"] or 0) + 1
+                locked_until = 0.0
+                if failed >= MAX_LOGIN_FAILURES:
+                    locked_until = now + LOCKOUT_SECONDS
+                    failed = 0
+                self._db.execute(
+                    "UPDATE users SET failed_attempts = ?, locked_until = ? WHERE id = ?",
+                    (failed, locked_until, row["id"]),
+                )
+                self._db.commit()
+                return None
+            if int(row["failed_attempts"] or 0) or float(row["locked_until"] or 0):
+                self._db.execute(
+                    "UPDATE users SET failed_attempts = 0, locked_until = 0 WHERE id = ?",
+                    (row["id"],),
+                )
+                self._db.commit()
+                row = self._db.execute("SELECT * FROM users WHERE id = ?", (row["id"],)).fetchone()
         return _row_user(row)
 
     def issue_token(self, user: dict, ttl_seconds: int = TOKEN_TTL_SECONDS) -> str:
         now = int(time.time())
+        version = user.get("token_version")
+        if version is None:
+            fresh = self.get_user(str(user.get("id", "")))
+            version = fresh.get("token_version", 0) if fresh else 0
         payload = {
             "sub": user["id"],
             "username": user["username"],
             "iat": now,
             "exp": now + int(ttl_seconds),
+            "ver": int(version),
         }
         body = _b64e(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
         sig = hmac.new(self.secret, body.encode("ascii"), hashlib.sha256).digest()
@@ -263,9 +360,99 @@ class UserStore:
             if int(payload.get("exp", 0)) < int(time.time()):
                 return None
             sub = str(payload.get("sub", ""))
+            version = payload.get("ver")
+            if not isinstance(version, int):
+                return None
         except Exception:
             return None
-        return self.get_user(sub)
+        user = self.get_user(sub)
+        if user is None:
+            return None
+        if int(user.get("token_version", 0)) != version:
+            return None
+        return user
+
+    def revoke_tokens(self, user_id: str) -> bool:
+        """吊销用户所有已签发令牌（登出/改密/重置时递增 token_version）。"""
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE users SET token_version = token_version + 1 WHERE id = ?",
+                (user_id,),
+            )
+            self._db.commit()
+        return cur.rowcount > 0
+
+    def change_password(self, user_id: str, old_password: str, new_password: str) -> dict:
+        pwd = validate_password(new_password)
+        with self._lock:
+            row = self._db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if row is None:
+                raise ValueError("用户不存在")
+            if not verify_password(old_password or "", row["password_hash"]):
+                raise ValueError("当前密码错误")
+            self._db.execute(
+                "UPDATE users SET password_hash = ?, token_version = token_version + 1, "
+                "failed_attempts = 0, locked_until = 0 WHERE id = ?",
+                (hash_password(pwd), user_id),
+            )
+            self._db.commit()
+        updated = self.get_user(user_id)
+        if updated is None:
+            raise RuntimeError("修改密码后读取用户失败")
+        return updated
+
+    def reset_password(self, user_id: str, new_password: str | None = None) -> tuple[dict, str]:
+        """管理员重置密码：未提供新密码时生成一次性随机密码并返回。"""
+        pwd = validate_password(new_password) if new_password else secrets.token_urlsafe(9)
+        with self._lock:
+            row = self._db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if row is None:
+                raise ValueError("用户不存在")
+            self._db.execute(
+                "UPDATE users SET password_hash = ?, token_version = token_version + 1, "
+                "failed_attempts = 0, locked_until = 0 WHERE id = ?",
+                (hash_password(pwd), user_id),
+            )
+            self._db.commit()
+        updated = self.get_user(user_id)
+        if updated is None:
+            raise RuntimeError("重置密码后读取用户失败")
+        return updated, pwd
+
+    def set_role(self, user_id: str, role: str) -> dict:
+        if role not in ("admin", "user"):
+            raise ValueError("角色只能是 admin 或 user")
+        with self._lock:
+            row = self._db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if row is None:
+                raise ValueError("用户不存在")
+            if row["role"] == "admin" and role != "admin":
+                admins = int(
+                    self._db.execute("SELECT COUNT(*) AS c FROM users WHERE role = 'admin'").fetchone()["c"]
+                )
+                if admins <= 1:
+                    raise ValueError("不能降级最后一个管理员")
+            self._db.execute("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
+            self._db.commit()
+        updated = self.get_user(user_id)
+        if updated is None:
+            raise RuntimeError("更新角色后读取用户失败")
+        return updated
+
+    def delete_user(self, user_id: str) -> bool:
+        with self._lock:
+            row = self._db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if row is None:
+                raise ValueError("用户不存在")
+            if row["role"] == "admin":
+                admins = int(
+                    self._db.execute("SELECT COUNT(*) AS c FROM users WHERE role = 'admin'").fetchone()["c"]
+                )
+                if admins <= 1:
+                    raise ValueError("不能删除最后一个管理员")
+            self._db.execute("DELETE FROM users WHERE id = ?", (user_id,))
+            self._db.commit()
+        return True
 
     def ping(self) -> bool:
         with self._lock:

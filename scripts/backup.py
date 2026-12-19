@@ -114,6 +114,31 @@ def backup_data(
     return manifest
 
 
+def prune_backups(root: Path | str, keep: int = 7) -> list[str]:
+    """仅保留指定根目录下最近 keep 个备份目录（含 manifest.json），返回被删除的目录名。"""
+    base = Path(root)
+    if keep < 1 or not base.is_dir():
+        return []
+    backups: list[tuple[str, Path]] = []
+    for child in base.iterdir():
+        if not child.is_dir():
+            continue
+        manifest = child / "manifest.json"
+        if not manifest.is_file():
+            continue
+        try:
+            created = str(json.loads(manifest.read_text(encoding="utf-8")).get("created_at") or "")
+        except Exception:
+            created = ""
+        backups.append((created or child.name, child))
+    backups.sort(key=lambda x: (x[0], x[1].name))
+    removed: list[str] = []
+    for _, path in backups[:-keep]:
+        shutil.rmtree(path, ignore_errors=True)
+        removed.append(path.name)
+    return removed
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="备份 data/ 与 Qdrant 快照（不含可重建的 data/images）")
     parser.add_argument("--data-dir", default="data")
@@ -121,6 +146,7 @@ def main() -> None:
     parser.add_argument("--qdrant-url", default="http://127.0.0.1:6333")
     parser.add_argument("--collection", default="docqa_chunks")
     parser.add_argument("--skip-qdrant", action="store_true")
+    parser.add_argument("--keep", type=int, default=7, help="仅保留最近 N 份备份（按 manifest.created_at；0 表示不清理）")
     args = parser.parse_args()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     out = Path(args.out) if args.out else Path("backups") / f"docqa-{stamp}"
@@ -131,7 +157,16 @@ def main() -> None:
         collection=args.collection,
         include_qdrant=not args.skip_qdrant,
     )
-    print(json.dumps({"out": str(out), "manifest": manifest}, ensure_ascii=False, indent=2))
+    removed: list[str] = []
+    if args.keep > 0:
+        removed = prune_backups(out.parent, args.keep)
+    print(
+        json.dumps(
+            {"out": str(out), "manifest": manifest, "pruned": removed},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
 
 
 if __name__ == "__main__":
