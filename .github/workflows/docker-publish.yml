@@ -34,7 +34,7 @@ jobs:
             -t "${{ steps.meta.outputs.image }}:sha-${GITHUB_SHA::7}" .
 
       - name: Trivy vulnerability scan (HIGH/CRITICAL, ignore unfixed)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ steps.meta.outputs.image }}:${{ github.ref_name }}
           format: table
