@@ -92,6 +92,12 @@ def page(browser, e2e_server):
         accept_downloads=True,
         viewport={"width": 1280, "height": 900},
     )
+    reg = context.request.post(
+        e2e_server + "/auth/register",
+        data={"username": "e2e", "password": "password123"},
+    )
+    if not reg.ok:
+        raise RuntimeError(f"E2E auth register failed: {reg.status} {reg.text()}")
     page = context.new_page()
     page.set_default_timeout(10000)
     yield page

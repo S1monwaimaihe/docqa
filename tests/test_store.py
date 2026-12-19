@@ -99,6 +99,7 @@ def test_index_meta_mismatch_and_recreate():
         "embed_model": EMBED_MODEL,
         "embed_dim": str(EMBED_DIM),
         "schema_version": str(INDEX_SCHEMA_VERSION),
+        "index_epoch": "1",
     }
 
     store._db.execute(
@@ -237,7 +238,8 @@ def test_registry_migrates_legacy_db_and_adds_source_path(tmp_path):
         version = store._db.execute(
             "SELECT version FROM schema_meta WHERE component = 'document_store'"
         ).fetchone()[0]
-        assert version == 2
+        assert version == 3
+        assert old["owner_id"] == "legacy"
         assert store._db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         assert store.set_source_path("old", "data/uploads/old.pdf") is True
         assert store.get_document("old")["source_path"] == "data/uploads/old.pdf"

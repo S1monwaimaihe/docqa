@@ -36,6 +36,23 @@ SPARSE_WEIGHT = 0.4
 EXCERPT_MAX = 180
 
 
+_DOC_NAME_STOP = {"ct", "t", "pdf", "map", "tactical", "library"}
+_DOC_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def document_aliases(filename: str, doc_id: str | None = None) -> set[str]:
+    """从文件名提取可用于识别“问题中明确提到某文档”的别名（如 anubis、mirage、dust2）。"""
+    stem = re.sub(r"\.pdf$", "", (filename or "").lower())
+    aliases = {
+        tok
+        for tok in _DOC_TOKEN_RE.findall(stem)
+        if len(tok) >= 3 and not tok.isdigit() and tok not in _DOC_NAME_STOP and any(ch.isalpha() for ch in tok)
+    }
+    if doc_id and len(doc_id) >= 6 and any(ch.isalpha() for ch in doc_id):
+        aliases.add(doc_id.lower())
+    return aliases
+
+
 def tokenize(text: str) -> list[str]:
     tokens: list[str] = []
     for seg in TOKEN_RE.findall(text.lower()):
@@ -62,6 +79,7 @@ class Retriever:
         self.dense_top_n = DENSE_TOP_N
         self.rerank_top_n = RERANK_TOP_N
         self.reranker = None
+        self._epoch: int | None = None
         # 默认关闭重排序：评估中纯重排序使 hit@1 0.969→0.844、MRR 0.984→0.917，且增加约 1.4s/次 CPU 延迟
         # 需要时可设 USE_RERANKER=1 开启（模型 BAAI/bge-reranker-base）
         use_reranker = bool(settings.use_reranker)
@@ -87,16 +105,44 @@ class Retriever:
 
     def refresh(self) -> None:
         """从向量库重新加载块列表与条目父块并重建 BM25 索引（上传/删除文档后调用）。"""
-        try:
-            chunks = self.store.scroll_chunks(include_entries=True)
-        except TypeError:
-            chunks = self.store.scroll_chunks()
+        getter = getattr(self.store, "get_index_epoch", None)
+        chunks: list[dict] = []
+        epoch: int | None = None
+        # 读取前后各取一次 epoch，避免跨 worker 写入刚好发生在 scroll 中间导致缓存标记错误
+        for _ in range(3):
+            before = getter() if callable(getter) else None
+            try:
+                chunks = self.store.scroll_chunks(include_entries=True)
+            except TypeError:
+                chunks = self.store.scroll_chunks()
+            after = getter() if callable(getter) else None
+            if before == after:
+                try:
+                    epoch = int(after) if after is not None else None
+                except (TypeError, ValueError):
+                    epoch = None
+                break
         with self._guard():
             self.chunks = chunks
             self._chunk_by_id = {c["id"]: c for c in self.chunks}
+            self._epoch = epoch
             for attr in ("_doc_tfs", "_doc_lens", "_df", "_avgdl"):
                 if hasattr(self, attr):
                     delattr(self, attr)
+
+    def refresh_if_stale(self) -> bool:
+        """检查共享 SQLite 的索引 epoch：其他 worker 写入后自动重建本进程缓存。"""
+        getter = getattr(self.store, "get_index_epoch", None)
+        if not callable(getter):
+            return False
+        try:
+            epoch = int(getter())
+        except (TypeError, ValueError):
+            return False
+        if getattr(self, "_epoch", None) == epoch:
+            return False
+        self.refresh()
+        return True
 
     def _ensure_bm25(self) -> None:
         if hasattr(self, "_doc_tfs"):
@@ -133,11 +179,46 @@ class Retriever:
                     scores[i] += idf * f * (BM25_K1 + 1) / denom
         return scores
 
-    def search(self, question: str, doc_id: str | None = None) -> list[dict]:
+    def search(self, question: str, doc_id: str | None = None, owner_id: str | None = None) -> list[dict]:
         with self._guard():
-            return self._search_locked(question, doc_id)
+            self.refresh_if_stale()
+            return self._search_locked(question, doc_id, owner_id)
 
-    def _search_locked(self, question: str, doc_id: str | None = None) -> list[dict]:
+    def _search_locked(
+        self, question: str, doc_id: str | None = None, owner_id: str | None = None
+    ) -> list[dict]:
+        owner_doc_ids: list[str] | None = None
+        if owner_id:
+            try:
+                owned = self.store.list_documents(owner_id=owner_id)
+            except TypeError:
+                owned = [d for d in self.store.list_documents() if d.get("owner_id") == owner_id]
+            owner_doc_ids = [d["id"] for d in owned]
+            if not owner_doc_ids:
+                return []
+            if doc_id and doc_id not in owner_doc_ids:
+                return []
+        restrict_ids: list[str] | None = None
+        if not doc_id:
+            try:
+                all_docs = self.store.list_documents()
+            except Exception:
+                all_docs = []
+            allowed_ids = set(owner_doc_ids) if owner_doc_ids is not None else {d["id"] for d in all_docs}
+            q_lower = question.lower()
+            mentioned: set[str] = set()
+            for doc in all_docs:
+                did = str(doc.get("id", ""))
+                if did not in allowed_ids:
+                    continue
+                for alias in document_aliases(str(doc.get("filename", "")), did):
+                    if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", q_lower):
+                        mentioned.add(did)
+                        break
+            if mentioned:
+                restrict_ids = sorted(mentioned)
+            elif owner_doc_ids is not None:
+                restrict_ids = owner_doc_ids
         qv = self.model.encode([question], normalize_embeddings=True)[0]
         ids = set(ID_RE.findall(question.upper()))
         allow_catalog = any(h in question for h in CATALOG_HINTS)
@@ -170,38 +251,46 @@ class Retriever:
             return bool(codes) and (chunk.get("doc_id", ""), str(codes[0]).upper()) in entry_keys
 
         # 1) Qdrant 向量召回（带 doc_id / kind 元数据过滤）
+        dense_kwargs: dict = {
+            "limit": dense_top_n,
+            "doc_id": doc_id,
+            "kinds": include_kinds,
+            "exclude_kinds": exclude_kinds,
+        }
+        if restrict_ids is not None and not doc_id:
+            dense_kwargs["doc_ids"] = restrict_ids
         dense_hits = [
             h
-            for h in self.store.search_dense(
-                qv,
-                limit=dense_top_n,
-                doc_id=doc_id,
-                kinds=include_kinds,
-                exclude_kinds=exclude_kinds,
-            )
+            for h in self.store.search_dense(qv, **dense_kwargs)
             if not covered_page_payload(h.get("payload", {}))
         ]
         base_dense: dict[str, float] = {h["id"]: h["score"] for h in dense_hits}
         payloads: dict[str, dict] = {h["id"]: h.get("payload", {}) for h in dense_hits}
 
         # 2) 编号命中：额外做 codes 过滤检索，命中块 +0.5 加权
+        #    条目父块与页块分开查：同一编号的 detail 页可能占满 top10，导致条目父块被挤掉；
+        #    被条目覆盖的 detail 页仍会跳过，无条目文档（如 orion）由 detail 兜底。
         boost_ids: set[str] = set()
         if ids:
-            id_hits = self.store.search_dense(
-                qv,
-                limit=10,
-                doc_id=doc_id,
-                kinds=include_kinds,
-                exclude_kinds=exclude_kinds,
-                codes=sorted(ids),
-            )
-            for h in id_hits:
-                if covered_page_payload(h.get("payload", {})):
-                    continue
-                cid = h["id"]
-                base_dense.setdefault(cid, h["score"])
-                payloads.setdefault(cid, h.get("payload", {}))
-                boost_ids.add(cid)
+            kind_names = include_kinds if include_kinds is not None else ["entry", "detail", "toc", "section", "cover"]
+            kind_filters = [["entry"]] + [[k] for k in kind_names if k != "entry"]
+            for kind_filter in kind_filters:
+                id_kwargs: dict = {
+                    "limit": 20,
+                    "doc_id": doc_id,
+                    "kinds": kind_filter,
+                    "codes": sorted(ids),
+                }
+                if restrict_ids is not None and not doc_id:
+                    id_kwargs["doc_ids"] = restrict_ids
+                id_hits = self.store.search_dense(qv, **id_kwargs)
+                for h in id_hits:
+                    if covered_page_payload(h.get("payload", {})):
+                        continue
+                    cid = h["id"]
+                    base_dense.setdefault(cid, h["score"])
+                    payloads.setdefault(cid, h.get("payload", {}))
+                    boost_ids.add(cid)
         dense_scores = {cid: base_dense[cid] + (ID_BOOST if cid in boost_ids else 0.0) for cid in base_dense}
         dense_order = sorted(dense_scores, key=lambda cid: -dense_scores[cid])
         dense_rank = {cid: r + 1 for r, cid in enumerate(dense_order)}
@@ -209,8 +298,13 @@ class Retriever:
         # 3) BM25 词面召回（在同样过滤条件的内存块上计算）
         bm25 = self._bm25_scores(question)
         eligible: list[int] = []
+        restrict_set = set(restrict_ids) if restrict_ids is not None else None
         for i, chunk in enumerate(self.chunks):
             if doc_id and chunk.get("doc_id") != doc_id:
+                continue
+            if not doc_id and restrict_set is not None and chunk.get("doc_id") not in restrict_set:
+                continue
+            if owner_id and chunk.get("owner_id") != owner_id:
                 continue
             kind = chunk.get("kind", "detail")
             if include_kinds and kind not in include_kinds:

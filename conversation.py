@@ -3,10 +3,12 @@ import re
 import sqlite3
 import threading
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
 from config import settings
+from proclock import cross_process_lock
 
 
 def _now() -> str:
@@ -27,11 +29,13 @@ def _row_message(row: sqlite3.Row) -> dict:
 
 
 def _row_session(row: sqlite3.Row) -> dict:
+    keys = row.keys()
     return {
         "id": row["id"],
         "title": row["title"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
+        "owner_id": row["owner_id"] if "owner_id" in keys else "legacy",
     }
 
 
@@ -41,21 +45,25 @@ class ConversationStore:
     def __init__(self, path: str | None = None) -> None:
         raw = path or settings.docqa_registry
         self.path = raw
-        if raw == ":memory:":
+        memory_db = raw == ":memory:"
+        if memory_db:
             self._db = sqlite3.connect(":memory:", check_same_thread=False)
         else:
             p = Path(raw)
             p.parent.mkdir(parents=True, exist_ok=True)
             self._db = sqlite3.connect(str(p), timeout=10, check_same_thread=False)
-            try:
-                self._db.execute("PRAGMA journal_mode=WAL")
-            except sqlite3.Error:
-                pass
         self._db.row_factory = sqlite3.Row
         self._lock = threading.RLock()
-        with self._lock:
-            self._db.execute("PRAGMA busy_timeout=5000")
-            self._migrate()
+        lock_ctx = nullcontext() if memory_db else cross_process_lock(f"{raw}.init")
+        with lock_ctx:
+            if not memory_db:
+                try:
+                    self._db.execute("PRAGMA journal_mode=WAL")
+                except sqlite3.Error:
+                    pass
+            with self._lock:
+                self._db.execute("PRAGMA busy_timeout=5000")
+                self._migrate()
 
     def _migrate(self) -> None:
         self._db.execute(
@@ -93,8 +101,22 @@ class ConversationStore:
             self._db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)"
             )
+            version = 1
             self._db.execute(
                 "INSERT OR REPLACE INTO schema_meta(component, version) VALUES ('conversation_store', 1)"
+            )
+            self._db.commit()
+        if version < 2:
+            cols = {r["name"] for r in self._db.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "owner_id" not in cols:
+                self._db.execute(
+                    "ALTER TABLE sessions ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'legacy'"
+                )
+            self._db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_owner_seq ON sessions(owner_id, updated_seq)"
+            )
+            self._db.execute(
+                "INSERT OR REPLACE INTO schema_meta(component, version) VALUES ('conversation_store', 2)"
             )
             self._db.commit()
 
@@ -105,7 +127,15 @@ class ConversationStore:
             ).fetchone()
         return int(row["version"]) if row else 0
 
-    def create_session(self, title: str = "") -> dict:
+    def _owned_session(self, session_id: str, owner_id: str | None) -> sqlite3.Row | None:
+        row = self._db.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if row is None:
+            return None
+        if owner_id is not None and row["owner_id"] != owner_id:
+            return None
+        return row
+
+    def create_session(self, title: str = "", owner_id: str = "legacy") -> dict:
         sid = uuid.uuid4().hex[:12]
         now = _now()
         with self._lock:
@@ -113,31 +143,38 @@ class ConversationStore:
                 "SELECT COALESCE(MAX(updated_seq), 0) + 1 FROM sessions"
             ).fetchone()[0]
             self._db.execute(
-                "INSERT INTO sessions(id, title, created_at, updated_at, updated_seq) VALUES (?,?,?,?,?)",
-                (sid, title or "新对话", now, now, seq),
+                "INSERT INTO sessions(id, title, created_at, updated_at, updated_seq, owner_id) VALUES (?,?,?,?,?,?)",
+                (sid, title or "新对话", now, now, seq, owner_id or "legacy"),
             )
             self._db.commit()
             row = self._db.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
         return _row_session(row)
 
-    def list_sessions(self) -> list[dict]:
+    def list_sessions(self, owner_id: str | None = None) -> list[dict]:
         with self._lock:
-            rows = self._db.execute(
-                "SELECT * FROM sessions ORDER BY updated_seq DESC, updated_at DESC, id DESC"
-            ).fetchall()
+            if owner_id is None:
+                rows = self._db.execute(
+                    "SELECT * FROM sessions ORDER BY updated_seq DESC, updated_at DESC, id DESC"
+                ).fetchall()
+            else:
+                rows = self._db.execute(
+                    "SELECT * FROM sessions WHERE owner_id = ? "
+                    "ORDER BY updated_seq DESC, updated_at DESC, id DESC",
+                    (owner_id,),
+                ).fetchall()
         return [_row_session(r) for r in rows]
 
-    def get_session(self, session_id: str) -> dict | None:
+    def get_session(self, session_id: str, owner_id: str | None = None) -> dict | None:
         with self._lock:
-            row = self._db.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            row = self._owned_session(session_id, owner_id)
         return _row_session(row) if row else None
 
-    def rename_session(self, session_id: str, title: str) -> dict | None:
+    def rename_session(self, session_id: str, title: str, owner_id: str | None = None) -> dict | None:
         clean = re.sub(r"\s+", " ", title).strip()
         if not clean:
             raise ValueError("会话标题不能为空")
         with self._lock:
-            session = self._db.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            session = self._owned_session(session_id, owner_id)
             if session is None:
                 return None
             seq = self._db.execute(
@@ -151,12 +188,24 @@ class ConversationStore:
             row = self._db.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
         return _row_session(row)
 
-    def delete_session(self, session_id: str) -> bool:
+    def delete_session(self, session_id: str, owner_id: str | None = None) -> bool:
         with self._lock:
-            cur = self._db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            session = self._owned_session(session_id, owner_id)
+            if session is None:
+                return False
+            self._db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             self._db.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
             self._db.commit()
-        return cur.rowcount > 0
+        return True
+
+    def claim_legacy_sessions(self, owner_id: str) -> int:
+        """首个账号接管升级前/默认的 legacy 会话。"""
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE sessions SET owner_id = ? WHERE owner_id = 'legacy'", (owner_id,)
+            )
+            self._db.commit()
+        return cur.rowcount
 
     def add_turn(
         self,
@@ -166,12 +215,13 @@ class ConversationStore:
         rewritten_query: str | None = None,
         doc_id: str | None = None,
         sources: list[dict] | None = None,
+        owner_id: str | None = None,
     ) -> tuple[dict, dict]:
         """一次事务写入 user/assistant 两条消息，并刷新会话标题与 updated_at。"""
         now = _now()
         sources_json = json.dumps(sources or [], ensure_ascii=False)
         with self._lock:
-            session = self._db.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            session = self._owned_session(session_id, owner_id)
             if session is None:
                 raise KeyError(session_id)
             cur = self._db.execute(

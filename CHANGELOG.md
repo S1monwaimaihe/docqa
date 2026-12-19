@@ -1,3 +1,60 @@
+# 变更说明：认证与多用户隔离 / 多 worker / 上传目录自动入库
+
+- 变更日期：2026-12-19
+- 变更范围：`docqa` 单仓库（FastAPI + Qdrant + SQLite + 单页前端），不新增第三方依赖
+- 验证结论：静态检查通过；`pytest` 127 passed（1 skipped 为未设置 `QDRANT_TEST_URL` 的真实 Qdrant 集成用例；设置后 128 passed）；覆盖率 85.40%；Playwright E2E 7 passed（含注册/登录/登出 UI）
+
+---
+
+## 1. 目标（补齐此前未覆盖的四项）
+
+1. **评估集覆盖新地图**：`eval_set.json` 62 → **74 题**（65 正例 + 9 负例），新增 5 张地图 ancient / cache / dust2 / inferno / nuke 的 11 道正例（含多页条目、不同阵营）与 1 道不存在编号负例。
+2. **登录鉴权与多用户隔离**：新增 `auth.py`（`users` 表、PBKDF2-HMAC-SHA256 密码哈希、HMAC 无状态令牌、Cookie/Bearer 双通道）与 `/auth/register|login|logout|me`；文档、检索、页面原文、图片、会话与消息全部按 `owner_id` 隔离，跨用户统一 404；首个注册账号为管理员并自动接管升级前的无主文档/会话；`ALLOW_REGISTRATION=0` 可关闭注册。
+3. **多 worker / 多副本**：
+   - 共享 SQLite `index_meta.index_epoch`：文档/条目写入或删除时递增，各 worker 在检索与健康检查前比较 epoch 并重建 chunks/BM25/entries 缓存；
+   - 上传目录 watcher 通过 `service_locks` 租约跨进程选主，文件处理前续租；
+   - `/metrics` 通过共享 `data/metrics.sqlite` 的 worker 快照聚合多进程指标（5 分钟过期为陈旧快照），进程退出清理自身行；
+   - `images.py` 图片/缩略图/manifest 改为临时文件 + `os.replace` 原子写入，支持共享卷并发；
+   - Docker `WEB_CONCURRENCY=N` 可启用多 uvicorn worker；`AUTH_SECRET` 缺省时自动生成并复用 `data/.auth_secret`（含并发创建重试）。
+4. **上传目录自动入库**：新增 `watcher.py`（`UploadWatcher` 后台线程 + 可 `python watcher.py --once` 单次扫描）；默认每 10 秒扫描 `data/uploads/*.pdf`，按文件大小+mtime+sha256 去重，已入库/规范副本/损坏文件/重复内容分别记录状态，入库后写规范副本并刷新检索；已删除文档的原始投放文件不会再次被自动导入；默认归属首个管理员（`AUTO_INGEST_OWNER` 可覆盖，未注册用户前为 `legacy` 后续由首个账号接管）。
+
+### 检索相关修复（新地图加入评估后暴露）
+
+- 编号命中（`CT-xxx`/`T-xxx`）原先单次 `limit=10` 查询常被同一编号的 detail 页占满，条目父块被 `covered_page_payload` 跳过后导致编号加权失效、跨文档题互相挤占；现按 `entry` / `detail`（及允许目录时的 toc/section/cover）分别查询再合并加权。
+- 问题中明确出现文档别名（如 `anubis`、`Mirage`、`Dust2`，由文件名/`doc_id` 自动提取）时，将检索限制在点名文档内，解决“anubis 和 Mirage 的 CT-007 分别是…”这类跨文档对比题被其他地图挤掉来源的问题；未点名文档时行为不变（结合 owner 隔离自动限制当前用户文档）。
+
+## 2. 数据库迁移
+
+- `document_store` schema **v3**：`documents` 重建为包含 `owner_id` 且 `(owner_id, sha256)` 唯一，保留 `source_path` 与全部旧数据（旧记录 `owner_id='legacy'`）；新增 `upload_watch_state` 与 `service_locks` 表。
+- `conversation_store` schema **v2**：`sessions` 增加 `owner_id`（旧会话 `legacy`，由首个注册账号接管）。
+- `user_store` schema **v1**：`users(id, username UNIQUE COLLATE NOCASE, password_hash, role, created_at)`。
+- 同内容在不同用户下可分别入库：新用户的 `doc_id` 自动使用 `<sha10>-<user6>` 后缀，Qdrant 点/图片缓存/上传文件均不冲突。
+
+## 3. 前端与接口
+
+- 首页增加登录/注册界面：未登录仅显示认证卡片；注册后自动刷新进入应用；顶栏显示用户名/角色与“退出登录”；登录失败展示后端错误。
+- `POST /auth/register`（201，首个用户管理员并接管 legacy 数据）、`POST /auth/login`、`POST /auth/logout`、`GET /auth/me`。
+- 所有 `/documents*`、`/sessions*`、`/ask*`、`/auth/me` 需登录；`/health`、`/ready`、`/metrics` 保持免鉴权供探针/Prometheus 抓取。
+- 前端所有 fetch 同源自动携带 HttpOnly Cookie；图片 `<img>` 可直接加载受保护图片接口。
+
+## 4. 配置与部署
+
+- 新增配置：`AUTH_SECRET`、`AUTH_COOKIE_SECURE`、`ALLOW_REGISTRATION`、`METRICS_DB`、`UPLOAD_WATCH_INTERVAL`、`AUTO_INGEST_OWNER`、`WEB_CONCURRENCY`（同步更新 `.env.example`）。
+- Dockerfile 拷贝 `auth.py`/`watcher.py`，启动命令支持 `--workers ${WEB_CONCURRENCY:-1}`；compose 传递 `WEB_CONCURRENCY` 与 `UPLOAD_WATCH_INTERVAL`。
+- mypy 覆盖 22 个文件（新增 `auth.py`、`watcher.py`、`proclock.py`）。
+
+## 5. 测试与验证
+
+- 部署注意：Windows Docker Desktop 的 bind mount 下 SQLite WAL 不适合宿主机与容器同时打开同一 `data/registry.sqlite`；文档已注明宿主机维护/eval/备份前先停 `docqa` 或改用容器内执行。初次验证时曾有宿主机与容器并发导致测试文档/旧表结构覆盖的问题，已从 `backups/20261219-pre-0.3.0/registry.sqlite` 恢复并复核生产 7 文档、2182 chunks。
+- 评估结果：完整 74 题 **65/65 正例 + 9/9 负例**（errors 0，images_checked 60 / image_issues 0，平均延迟 7.25s，prompt 635 / completion 395）；修复新地图加入后暴露的跨文档编号检索退化（x01–x03 全部通过）。
+- 新增 `tests/test_auth.py`（密码哈希/令牌/注册登录/首个账号接管/跨用户文档-检索-会话-图片隔离/密钥文件持久化）。
+- 新增 `tests/test_watcher.py`（自动入库幂等、重复/损坏/异常文件、管理员归属、`AUTO_INGEST_OWNER`、租约互斥、线程退出）。
+- 新增 `tests/test_multiworker.py`（跨 Retriever epoch 同步、租约互斥与过期、无 epoch 旧 store 兼容）；`tests/test_metrics.py` 新增多 worker 快照聚合测试。
+- 现有测试适配认证 Cookie、schema v3/v2 与 `index_epoch`；全部 127 passed（1 skipped；设置 `QDRANT_TEST_URL` 时 128 passed），覆盖率 85.40%。
+- Playwright E2E 新增注册/登录/错误密码/登出测试，共 7 passed。
+
+---
+
 # 变更说明：C 多轮对话与引用验证
 
 - 变更日期：2026-12-18

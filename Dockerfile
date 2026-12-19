@@ -24,7 +24,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-project
 
 # 2) 再拷贝运行所需代码（data/ 与 .env 不进镜像，运行期挂载/注入）
-COPY app.py config.py constants.py conversation.py entries.py images.py ingest.py llm.py log.py metrics.py ocr.py rag.py rewrite.py store.py ./
+COPY app.py auth.py config.py proclock.py constants.py conversation.py entries.py images.py ingest.py llm.py log.py metrics.py ocr.py rag.py rewrite.py store.py watcher.py ./
 COPY static ./static
 
 # 3) 非 root 用户运行；/app/data 留给索引文件挂载，/models 缓存 HF 模型
@@ -39,4 +39,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)" || exit 1
 
 # --no-sync：不在启动时重新解析/安装依赖，直接用构建期装好的 .venv
-CMD ["uv", "run", "--no-sync", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
+# WEB_CONCURRENCY 可设为 >1 启用多 worker（索引 epoch / 指标 / 监听租约 / 图片缓存均已支持跨进程）
+CMD ["sh", "-c", "exec uv run --no-sync uvicorn app:app --host 0.0.0.0 --port 8000 --workers ${WEB_CONCURRENCY:-1}"]

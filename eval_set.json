@@ -1,64 +1,1251 @@
 [
-  {"id": "q01", "type": "positive", "question": "这本战术库的标题是什么？涉及哪张地图？", "keywords_any": ["Anubis", "阿努比斯"], "pages": [1], "doc_id": "anubis"},
-  {"id": "q02", "type": "positive", "question": "CT-001 的战术名称是什么？", "keywords": ["Navi清A外"], "pages": [7, 2], "doc_id": "anubis"},
-  {"id": "q03", "type": "positive", "question": "CT-003 的名称和编号是什么？", "keywords": ["CT-003", "G2"], "pages": [9, 2], "doc_id": "anubis"},
-  {"id": "q04", "type": "positive", "question": "CT-007 是哪个战队的什么战术？", "keywords": ["中出"], "keywords_any": ["C9", "Cloud9"], "pages": [13, 14, 15, 2], "doc_id": "anubis"},
-  {"id": "q05", "type": "positive", "question": "CT-024 的名称是什么？", "keywords_any": ["液体", "Liquid"], "pages": [39, 40, 2], "doc_id": "anubis"},
-  {"id": "q06", "type": "positive", "question": "CT-035 是谁的什么战术？", "keywords_any": ["小蜜蜂", "Vitality"], "pages": [55, 2], "doc_id": "anubis"},
-  {"id": "q07", "type": "positive", "question": "CT-040 叫什么？", "keywords": ["双柱架构"], "pages": [62, 3], "doc_id": "anubis"},
-  {"id": "q08", "type": "positive", "question": "CT-041 的名称是什么？", "keywords": ["B包死点"], "pages": [64, 63, 3], "doc_id": "anubis"},
-  {"id": "q09", "type": "positive", "question": "CT-042 是什么战术？", "keywords": ["Rush"], "pages": [65, 66, 3], "doc_id": "anubis"},
-  {"id": "q10", "type": "positive", "question": "CT-043 的名称是什么？", "keywords": ["整体防守架构"], "pages": [67, 3], "doc_id": "anubis"},
-  {"id": "q11", "type": "positive", "question": "CT-008 的名称是什么？", "keywords": ["不丢桥烟"], "pages": [16, 2], "doc_id": "anubis"},
-  {"id": "q12", "type": "positive", "question": "T-081 的条目名称是什么？", "keywords": ["非预瞄位"], "pages": [200, 201, 5], "doc_id": "anubis"},
-  {"id": "q13", "type": "positive", "question": "T-081 主要展示的是什么内容，属于哪一方？", "keywords": ["非预瞄位"], "keywords_any": ["进攻", "T方"], "pages": [200, 201, 5], "doc_id": "anubis"},
-  {"id": "q14", "type": "positive", "question": "T-081 所在页面底部标注的系列名称是什么？", "keywords": ["BOSHGG"], "pages": [200, 201, 5], "doc_id": "anubis"},
-  {"id": "q15", "type": "positive", "question": "CT 防守方共有多少内容条目？", "keywords": ["49"], "pages": [1, 6], "doc_id": "anubis"},
-  {"id": "q16", "type": "positive", "question": "战术目录页关于命名和编号的说明是什么？", "keywords": ["沿用", "索引"], "pages": [2, 3, 4, 5], "doc_id": "anubis"},
-  {"id": "q17", "type": "positive", "question": "原站战术图按什么顺序排列？", "keywords": ["来源顺序"], "pages": [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201], "doc_id": "anubis"},
-  {"id": "q18", "type": "positive", "question": "CT 防守方一共收录了多少张战术图？", "keywords": ["76"], "pages": [6], "doc_id": "anubis"},
-  {"id": "n01", "type": "negative", "question": "阿努比斯地图的胜率是多少？", "keywords": [], "pages": [], "doc_id": "anubis"},
-  {"id": "n02", "type": "negative", "question": "这份资料里提到的教练是谁？", "keywords": [], "pages": [], "doc_id": "anubis"},
-  {"id": "n03", "type": "negative", "question": "作者最喜欢的选手是哪位？", "keywords": [], "pages": [], "doc_id": "anubis"},
-  {"id": "q19", "type": "positive", "question": "CT-010 的名称是什么？", "keywords": ["Navi清水下"], "pages": [21, 2], "doc_id": "anubis"},
-  {"id": "q20", "type": "positive", "question": "CT-010 的名称括号里标注的选手 ID 是什么？", "keywords": ["jL"], "pages": [21], "doc_id": "anubis"},
-  {"id": "q21", "type": "positive", "question": "CT-011 清中远时使用什么闪？", "keywords": ["中远", "闪"], "pages": [22], "doc_id": "anubis"},
-  {"id": "q22", "type": "positive", "question": "CT-012 的战术名称和战队是什么？", "keywords": ["Aurora", "清A外"], "pages": [23, 2], "doc_id": "anubis"},
-  {"id": "q23", "type": "positive", "question": "CT-013 要投哪些道具？", "keywords": ["匪楼梯", "匪跳", "烟", "闪"], "pages": [24, 2], "doc_id": "anubis"},
-  {"id": "q24", "type": "positive", "question": "CT-015 的 B外隔断烟有几个出生位投法？", "keywords": ["出生位"], "pages": [27, 28, 2], "doc_id": "anubis"},
-  {"id": "q25", "type": "positive", "question": "CT-016 里谁负责水下台阶烟？", "keywords": ["右二"], "pages": [29, 2], "doc_id": "anubis"},
-  {"id": "q26", "type": "positive", "question": "T-001 的购买分配是什么？", "keywords": ["烟火", "半甲"], "pages": [85, 3], "doc_id": "anubis"},
-  {"id": "q27", "type": "positive", "question": "T-004 的道具组合有几套？", "keywords_any": ["两套", "2套", "两种", "2种"], "pages": [88, 3], "doc_id": "anubis"},
-  {"id": "q28", "type": "positive", "question": "T-006 的名称是什么？", "keywords": ["Navi夹B"], "pages": [91, 90, 3], "doc_id": "anubis"},
-  {"id": "q29", "type": "positive", "question": "T-030 的名称是什么？", "keywords": ["永恒之火", "混烟", "警家"], "pages": [125, 3], "doc_id": "anubis"},
-  {"id": "q30", "type": "positive", "question": "T-072 是谁的什么战术？", "keywords": ["EF", "静音接触", "A厅"], "pages": [184, 3], "doc_id": "anubis"},
-  {"id": "n04", "type": "negative", "question": "FaZe 在 Mirage 地图上有哪些战术？", "keywords": [], "pages": [], "doc_id": "anubis"},
-  {"id": "n05", "type": "negative", "question": "CT-099 的战术名称是什么？", "keywords": [], "pages": [], "doc_id": "anubis"},
-  {"id": "n06", "type": "negative", "question": "这份战术库的售价是多少？", "keywords": [], "pages": [], "doc_id": "anubis"},
-  {"id": "q31", "type": "positive", "question": "从B黑屋门口柱子跳投B外火的是哪个条目？", "keywords_any": ["CT-016", "第一时间清B外"], "pages": [29, 2], "doc_id": "anubis"},
-  {"id": "q32", "type": "positive", "question": "静步前进跳投矮墙的跳水闪出自哪个条目？", "keywords_any": ["Navi清水下", "CT-010"], "pages": [21, 2], "doc_id": "anubis"},
-  {"id": "q33", "type": "positive", "question": "ORION 项目的 API 网关端口是多少？", "keywords": ["9000"], "pages": [1], "doc_id": "orion"},
-  {"id": "q34", "type": "positive", "question": "ORION 项目由哪个团队负责？", "keywords": ["ATLAS"], "pages": [1], "doc_id": "orion"},
-  {"id": "q35", "type": "positive", "question": "ORION 部署在哪个区域？", "keywords": ["eu-west-2"], "pages": [1], "doc_id": "orion"},
-  {"id": "q36", "type": "positive", "question": "HELIOS 项目的管理控制台使用哪个端口？", "keywords": ["9443"], "pages": [2], "doc_id": "orion"},
-  {"id": "q37", "type": "positive", "question": "HELIOS 由哪个团队负责？", "keywords": ["NOVA"], "pages": [2], "doc_id": "orion"},
-  {"id": "n07", "type": "negative", "question": "ORION 项目的 CEO 是谁？", "keywords": [], "pages": [], "doc_id": "orion"},
-  {"id": "n08", "type": "negative", "question": "CT-001 的战术名称是什么？", "keywords": [], "pages": [], "doc_id": "orion"},
-  {"id": "m01", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 CT-001 手枪局战术名称和购买配置是什么？", "keywords": ["Faze重A", "半甲", "双枪"], "pages": [7]},
-  {"id": "m02", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 CT-007 的战术名称是什么？", "keywords": ["BIG", "第一时间清中"], "pages": [13, 14]},
-  {"id": "m03", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 CT-011 叫什么？", "keywords": ["第1.5时间反清中路"], "pages": [20]},
-  {"id": "m04", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 CT-013 在什么情况下从拱门投中远闪？", "keywords": ["点烟"], "pages": [22]},
-  {"id": "m05", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 CT-030 战术名称是什么？", "keywords": ["顶A1近点看两边"], "pages": [45]},
-  {"id": "m06", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 T-001 战术名称是什么？", "keywords": ["G2", "A爆弹-41"], "pages": [78]},
-  {"id": "m07", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 T-021 的装备和 B 包闪投法是什么？", "keywords": ["一烟两闪", "P250", "B2"], "pages": [106, 107]},
-  {"id": "m08", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 T-030 前期放点默认战术是什么？", "keywords": ["第二时间出中", "Jungle"], "pages": [122, 123, 124]},
-  {"id": "m09", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 T-046 名称是什么？", "keywords": ["小蜜蜂", "藏烟"], "pages": [153, 154]},
-  {"id": "m10", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 T-052 中谁负责跳投超市门口烟？", "keywords": ["四号位", "超市门口烟"], "pages": [161, 162]},
-  {"id": "m11", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 T-064 名称和核心配合是什么？", "keywords": ["Mouz", "中期夹B", "黑屋"], "pages": [178, 179, 180, 181, 182]},
-  {"id": "m12", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 T-089 属于哪类战术、名称是什么？", "keywords": ["非预瞄", "双架三架runboost"], "pages": [230, 231, 232, 233]},
-  {"id": "m13", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 CT-005 重B-302 的购买配置是什么？", "keywords": ["半甲", "拆弹器", "手雷"], "pages": [11]},
-  {"id": "m14", "type": "positive", "doc_id": "8b81f6e523", "question": "Mirage 的 T-050 小蜜蜂 B爆弹-41 的 B 小烟怎么投？", "keywords": ["B小烟", "W跳投"], "pages": [158]},
-  {"id": "x01", "type": "positive", "doc_id": null, "tags": ["cross"], "question": "anubis 和 Mirage 的 CT-007 分别是哪个战队的什么战术？", "keywords": ["C9", "中出", "BIG", "清中"], "pages": [13], "require_all_pages": true, "require_docs": ["anubis", "8b81f6e523"]},
-  {"id": "x02", "type": "positive", "doc_id": null, "tags": ["cross"], "question": "anubis 的 T-072 和 Mirage 的 CT-013 分别是什么战术？", "keywords": ["静音接触A厅", "第二时间清中远"], "pages": [184, 22], "require_all_pages": true, "require_docs": ["anubis", "8b81f6e523"]},
-  {"id": "x03", "type": "positive", "doc_id": null, "tags": ["cross"], "question": "anubis 的 T-081 和 Mirage 的 T-089 分别是哪一方的什么战术？", "keywords": ["非预瞄位", "双架三架runboost"], "pages": [200, 230], "require_all_pages": true, "require_docs": ["anubis", "8b81f6e523"]}
+  {
+    "id": "q01",
+    "type": "positive",
+    "question": "这本战术库的标题是什么？涉及哪张地图？",
+    "keywords_any": [
+      "Anubis",
+      "阿努比斯"
+    ],
+    "pages": [
+      1
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q02",
+    "type": "positive",
+    "question": "CT-001 的战术名称是什么？",
+    "keywords": [
+      "Navi清A外"
+    ],
+    "pages": [
+      7,
+      2
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q03",
+    "type": "positive",
+    "question": "CT-003 的名称和编号是什么？",
+    "keywords": [
+      "CT-003",
+      "G2"
+    ],
+    "pages": [
+      9,
+      2
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q04",
+    "type": "positive",
+    "question": "CT-007 是哪个战队的什么战术？",
+    "keywords": [
+      "中出"
+    ],
+    "keywords_any": [
+      "C9",
+      "Cloud9"
+    ],
+    "pages": [
+      13,
+      14,
+      15,
+      2
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q05",
+    "type": "positive",
+    "question": "CT-024 的名称是什么？",
+    "keywords_any": [
+      "液体",
+      "Liquid"
+    ],
+    "pages": [
+      39,
+      40,
+      2
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q06",
+    "type": "positive",
+    "question": "CT-035 是谁的什么战术？",
+    "keywords_any": [
+      "小蜜蜂",
+      "Vitality"
+    ],
+    "pages": [
+      55,
+      2
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q07",
+    "type": "positive",
+    "question": "CT-040 叫什么？",
+    "keywords": [
+      "双柱架构"
+    ],
+    "pages": [
+      62,
+      3
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q08",
+    "type": "positive",
+    "question": "CT-041 的名称是什么？",
+    "keywords": [
+      "B包死点"
+    ],
+    "pages": [
+      64,
+      63,
+      3
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q09",
+    "type": "positive",
+    "question": "CT-042 是什么战术？",
+    "keywords": [
+      "Rush"
+    ],
+    "pages": [
+      65,
+      66,
+      3
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q10",
+    "type": "positive",
+    "question": "CT-043 的名称是什么？",
+    "keywords": [
+      "整体防守架构"
+    ],
+    "pages": [
+      67,
+      3
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q11",
+    "type": "positive",
+    "question": "CT-008 的名称是什么？",
+    "keywords": [
+      "不丢桥烟"
+    ],
+    "pages": [
+      16,
+      2
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q12",
+    "type": "positive",
+    "question": "T-081 的条目名称是什么？",
+    "keywords": [
+      "非预瞄位"
+    ],
+    "pages": [
+      200,
+      201,
+      5
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q13",
+    "type": "positive",
+    "question": "T-081 主要展示的是什么内容，属于哪一方？",
+    "keywords": [
+      "非预瞄位"
+    ],
+    "keywords_any": [
+      "进攻",
+      "T方"
+    ],
+    "pages": [
+      200,
+      201,
+      5
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q14",
+    "type": "positive",
+    "question": "T-081 所在页面底部标注的系列名称是什么？",
+    "keywords": [
+      "BOSHGG"
+    ],
+    "pages": [
+      200,
+      201,
+      5
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q15",
+    "type": "positive",
+    "question": "CT 防守方共有多少内容条目？",
+    "keywords": [
+      "49"
+    ],
+    "pages": [
+      1,
+      6
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q16",
+    "type": "positive",
+    "question": "战术目录页关于命名和编号的说明是什么？",
+    "keywords": [
+      "沿用",
+      "索引"
+    ],
+    "pages": [
+      2,
+      3,
+      4,
+      5
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q17",
+    "type": "positive",
+    "question": "原站战术图按什么顺序排列？",
+    "keywords": [
+      "来源顺序"
+    ],
+    "pages": [
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      110,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125,
+      126,
+      127,
+      128,
+      129,
+      130,
+      131,
+      132,
+      133,
+      134,
+      135,
+      136,
+      137,
+      138,
+      139,
+      140,
+      141,
+      142,
+      143,
+      144,
+      145,
+      146,
+      147,
+      148,
+      149,
+      150,
+      151,
+      152,
+      153,
+      154,
+      155,
+      156,
+      157,
+      158,
+      159,
+      160,
+      163,
+      164,
+      165,
+      166,
+      167,
+      168,
+      169,
+      170,
+      171,
+      172,
+      173,
+      174,
+      175,
+      176,
+      177,
+      178,
+      179,
+      180,
+      181,
+      182,
+      183,
+      184,
+      185,
+      186,
+      187,
+      188,
+      189,
+      190,
+      191,
+      192,
+      193,
+      194,
+      195,
+      196,
+      197,
+      198,
+      199,
+      200,
+      201
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q18",
+    "type": "positive",
+    "question": "CT 防守方一共收录了多少张战术图？",
+    "keywords": [
+      "76"
+    ],
+    "pages": [
+      6
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "n01",
+    "type": "negative",
+    "question": "阿努比斯地图的胜率是多少？",
+    "keywords": [],
+    "pages": [],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "n02",
+    "type": "negative",
+    "question": "这份资料里提到的教练是谁？",
+    "keywords": [],
+    "pages": [],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "n03",
+    "type": "negative",
+    "question": "作者最喜欢的选手是哪位？",
+    "keywords": [],
+    "pages": [],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q19",
+    "type": "positive",
+    "question": "CT-010 的名称是什么？",
+    "keywords": [
+      "Navi清水下"
+    ],
+    "pages": [
+      21,
+      2
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q20",
+    "type": "positive",
+    "question": "CT-010 的名称括号里标注的选手 ID 是什么？",
+    "keywords": [
+      "jL"
+    ],
+    "pages": [
+      21
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q21",
+    "type": "positive",
+    "question": "CT-011 清中远时使用什么闪？",
+    "keywords": [
+      "中远",
+      "闪"
+    ],
+    "pages": [
+      22
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q22",
+    "type": "positive",
+    "question": "CT-012 的战术名称和战队是什么？",
+    "keywords": [
+      "Aurora",
+      "清A外"
+    ],
+    "pages": [
+      23,
+      2
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q23",
+    "type": "positive",
+    "question": "CT-013 要投哪些道具？",
+    "keywords": [
+      "匪楼梯",
+      "匪跳",
+      "烟",
+      "闪"
+    ],
+    "pages": [
+      24,
+      2
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q24",
+    "type": "positive",
+    "question": "CT-015 的 B外隔断烟有几个出生位投法？",
+    "keywords": [
+      "出生位"
+    ],
+    "pages": [
+      27,
+      28,
+      2
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q25",
+    "type": "positive",
+    "question": "CT-016 里谁负责水下台阶烟？",
+    "keywords": [
+      "右二"
+    ],
+    "pages": [
+      29,
+      2
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q26",
+    "type": "positive",
+    "question": "T-001 的购买分配是什么？",
+    "keywords": [
+      "烟火",
+      "半甲"
+    ],
+    "pages": [
+      85,
+      3
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q27",
+    "type": "positive",
+    "question": "T-004 的道具组合有几套？",
+    "keywords_any": [
+      "两套",
+      "2套",
+      "两种",
+      "2种"
+    ],
+    "pages": [
+      88,
+      3
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q28",
+    "type": "positive",
+    "question": "T-006 的名称是什么？",
+    "keywords": [
+      "Navi夹B"
+    ],
+    "pages": [
+      91,
+      90,
+      3
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q29",
+    "type": "positive",
+    "question": "T-030 的名称是什么？",
+    "keywords": [
+      "永恒之火",
+      "混烟",
+      "警家"
+    ],
+    "pages": [
+      125,
+      3
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q30",
+    "type": "positive",
+    "question": "T-072 是谁的什么战术？",
+    "keywords": [
+      "EF",
+      "静音接触",
+      "A厅"
+    ],
+    "pages": [
+      184,
+      3
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "n04",
+    "type": "negative",
+    "question": "FaZe 在 Mirage 地图上有哪些战术？",
+    "keywords": [],
+    "pages": [],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "n05",
+    "type": "negative",
+    "question": "CT-099 的战术名称是什么？",
+    "keywords": [],
+    "pages": [],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "n06",
+    "type": "negative",
+    "question": "这份战术库的售价是多少？",
+    "keywords": [],
+    "pages": [],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q31",
+    "type": "positive",
+    "question": "从B黑屋门口柱子跳投B外火的是哪个条目？",
+    "keywords_any": [
+      "CT-016",
+      "第一时间清B外"
+    ],
+    "pages": [
+      29,
+      2
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q32",
+    "type": "positive",
+    "question": "静步前进跳投矮墙的跳水闪出自哪个条目？",
+    "keywords_any": [
+      "Navi清水下",
+      "CT-010"
+    ],
+    "pages": [
+      21,
+      2
+    ],
+    "doc_id": "anubis"
+  },
+  {
+    "id": "q33",
+    "type": "positive",
+    "question": "ORION 项目的 API 网关端口是多少？",
+    "keywords": [
+      "9000"
+    ],
+    "pages": [
+      1
+    ],
+    "doc_id": "orion"
+  },
+  {
+    "id": "q34",
+    "type": "positive",
+    "question": "ORION 项目由哪个团队负责？",
+    "keywords": [
+      "ATLAS"
+    ],
+    "pages": [
+      1
+    ],
+    "doc_id": "orion"
+  },
+  {
+    "id": "q35",
+    "type": "positive",
+    "question": "ORION 部署在哪个区域？",
+    "keywords": [
+      "eu-west-2"
+    ],
+    "pages": [
+      1
+    ],
+    "doc_id": "orion"
+  },
+  {
+    "id": "q36",
+    "type": "positive",
+    "question": "HELIOS 项目的管理控制台使用哪个端口？",
+    "keywords": [
+      "9443"
+    ],
+    "pages": [
+      2
+    ],
+    "doc_id": "orion"
+  },
+  {
+    "id": "q37",
+    "type": "positive",
+    "question": "HELIOS 由哪个团队负责？",
+    "keywords": [
+      "NOVA"
+    ],
+    "pages": [
+      2
+    ],
+    "doc_id": "orion"
+  },
+  {
+    "id": "n07",
+    "type": "negative",
+    "question": "ORION 项目的 CEO 是谁？",
+    "keywords": [],
+    "pages": [],
+    "doc_id": "orion"
+  },
+  {
+    "id": "n08",
+    "type": "negative",
+    "question": "CT-001 的战术名称是什么？",
+    "keywords": [],
+    "pages": [],
+    "doc_id": "orion"
+  },
+  {
+    "id": "m01",
+    "type": "positive",
+    "doc_id": "8b81f6e523",
+    "question": "Mirage 的 CT-001 手枪局战术名称和购买配置是什么？",
+    "keywords": [
+      "Faze重A",
+      "半甲",
+      "双枪"
+    ],
+    "pages": [
+      7
+    ]
+  },
+  {
+    "id": "m02",
+    "type": "positive",
+    "doc_id": "8b81f6e523",
+    "question": "Mirage 的 CT-007 的战术名称是什么？",
+    "keywords": [
+      "BIG",
+      "第一时间清中"
+    ],
+    "pages": [
+      13,
+      14
+    ]
+  },
+  {
+    "id": "m03",
+    "type": "positive",
+    "doc_id": "8b81f6e523",
+    "question": "Mirage 的 CT-011 叫什么？",
+    "keywords": [
+      "第1.5时间反清中路"
+    ],
+    "pages": [
+      20
+    ]
+  },
+  {
+    "id": "m04",
+    "type": "positive",
+    "doc_id": "8b81f6e523",
+    "question": "Mirage 的 CT-013 在什么情况下从拱门投中远闪？",
+    "keywords": [
+      "点烟"
+    ],
+    "pages": [
+      22
+    ]
+  },
+  {
+    "id": "m05",
+    "type": "positive",
+    "doc_id": "8b81f6e523",
+    "question": "Mirage 的 CT-030 战术名称是什么？",
+    "keywords": [
+      "顶A1近点看两边"
+    ],
+    "pages": [
+      45
+    ]
+  },
+  {
+    "id": "m06",
+    "type": "positive",
+    "doc_id": "8b81f6e523",
+    "question": "Mirage 的 T-001 战术名称是什么？",
+    "keywords": [
+      "G2",
+      "A爆弹-41"
+    ],
+    "pages": [
+      78
+    ]
+  },
+  {
+    "id": "m07",
+    "type": "positive",
+    "doc_id": "8b81f6e523",
+    "question": "Mirage 的 T-021 的装备和 B 包闪投法是什么？",
+    "keywords": [
+      "一烟两闪",
+      "P250",
+      "B2"
+    ],
+    "pages": [
+      106,
+      107
+    ]
+  },
+  {
+    "id": "m08",
+    "type": "positive",
+    "doc_id": "8b81f6e523",
+    "question": "Mirage 的 T-030 前期放点默认战术是什么？",
+    "keywords": [
+      "第二时间出中",
+      "Jungle"
+    ],
+    "pages": [
+      122,
+      123,
+      124
+    ]
+  },
+  {
+    "id": "m09",
+    "type": "positive",
+    "doc_id": "8b81f6e523",
+    "question": "Mirage 的 T-046 名称是什么？",
+    "keywords": [
+      "小蜜蜂",
+      "藏烟"
+    ],
+    "pages": [
+      153,
+      154
+    ]
+  },
+  {
+    "id": "m10",
+    "type": "positive",
+    "doc_id": "8b81f6e523",
+    "question": "Mirage 的 T-052 中谁负责跳投超市门口烟？",
+    "keywords": [
+      "四号位",
+      "超市门口烟"
+    ],
+    "pages": [
+      161,
+      162
+    ]
+  },
+  {
+    "id": "m11",
+    "type": "positive",
+    "doc_id": "8b81f6e523",
+    "question": "Mirage 的 T-064 名称和核心配合是什么？",
+    "keywords": [
+      "Mouz",
+      "中期夹B",
+      "黑屋"
+    ],
+    "pages": [
+      178,
+      179,
+      180,
+      181,
+      182
+    ]
+  },
+  {
+    "id": "m12",
+    "type": "positive",
+    "doc_id": "8b81f6e523",
+    "question": "Mirage 的 T-089 属于哪类战术、名称是什么？",
+    "keywords": [
+      "非预瞄",
+      "双架三架runboost"
+    ],
+    "pages": [
+      230,
+      231,
+      232,
+      233
+    ]
+  },
+  {
+    "id": "m13",
+    "type": "positive",
+    "doc_id": "8b81f6e523",
+    "question": "Mirage 的 CT-005 重B-302 的购买配置是什么？",
+    "keywords": [
+      "半甲",
+      "拆弹器",
+      "手雷"
+    ],
+    "pages": [
+      11
+    ]
+  },
+  {
+    "id": "m14",
+    "type": "positive",
+    "doc_id": "8b81f6e523",
+    "question": "Mirage 的 T-050 小蜜蜂 B爆弹-41 的 B 小烟怎么投？",
+    "keywords": [
+      "B小烟",
+      "W跳投"
+    ],
+    "pages": [
+      158
+    ]
+  },
+  {
+    "id": "x01",
+    "type": "positive",
+    "doc_id": null,
+    "tags": [
+      "cross"
+    ],
+    "question": "anubis 和 Mirage 的 CT-007 分别是哪个战队的什么战术？",
+    "keywords": [
+      "C9",
+      "中出",
+      "BIG",
+      "清中"
+    ],
+    "pages": [
+      13
+    ],
+    "require_all_pages": true,
+    "require_docs": [
+      "anubis",
+      "8b81f6e523"
+    ]
+  },
+  {
+    "id": "x02",
+    "type": "positive",
+    "doc_id": null,
+    "tags": [
+      "cross"
+    ],
+    "question": "anubis 的 T-072 和 Mirage 的 CT-013 分别是什么战术？",
+    "keywords": [
+      "静音接触A厅",
+      "第二时间清中远"
+    ],
+    "pages": [
+      184,
+      22
+    ],
+    "require_all_pages": true,
+    "require_docs": [
+      "anubis",
+      "8b81f6e523"
+    ]
+  },
+  {
+    "id": "x03",
+    "type": "positive",
+    "doc_id": null,
+    "tags": [
+      "cross"
+    ],
+    "question": "anubis 的 T-081 和 Mirage 的 T-089 分别是哪一方的什么战术？",
+    "keywords": [
+      "非预瞄位",
+      "双架三架runboost"
+    ],
+    "pages": [
+      200,
+      230
+    ],
+    "require_all_pages": true,
+    "require_docs": [
+      "anubis",
+      "8b81f6e523"
+    ]
+  },
+  {
+    "id": "nm01",
+    "type": "positive",
+    "question": "Ancient 的 CT-001 战术名称是什么？",
+    "keywords": [
+      "G2",
+      "保两边"
+    ],
+    "pages": [
+      7,
+      2
+    ],
+    "doc_id": "8f377d641c",
+    "tags": [
+      "new-map",
+      "ancient"
+    ]
+  },
+  {
+    "id": "nm02",
+    "type": "positive",
+    "question": "Ancient 的 CT-007 战术名称是什么？",
+    "keywords": [
+      "液体",
+      "中路强清"
+    ],
+    "pages": [
+      13,
+      14,
+      15,
+      2
+    ],
+    "doc_id": "8f377d641c",
+    "tags": [
+      "new-map",
+      "ancient"
+    ]
+  },
+  {
+    "id": "nm03",
+    "type": "positive",
+    "question": "Ancient 的 T-076 战术名称是什么？",
+    "keywords": [
+      "Tyloo",
+      "Fake B爆弹"
+    ],
+    "pages": [
+      212,
+      2
+    ],
+    "doc_id": "8f377d641c",
+    "tags": [
+      "new-map",
+      "ancient"
+    ]
+  },
+  {
+    "id": "nm04",
+    "type": "positive",
+    "question": "Cache 的 T-001 战术名称是什么？",
+    "keywords": [
+      "小蜜蜂",
+      "非常规出中夹A"
+    ],
+    "pages": [
+      5,
+      6,
+      2
+    ],
+    "doc_id": "4c816eeb98",
+    "tags": [
+      "new-map",
+      "cache"
+    ]
+  },
+  {
+    "id": "nm05",
+    "type": "positive",
+    "question": "Cache 的 T-003 是哪个战队的什么战术？",
+    "keywords": [
+      "眼球",
+      "B爆弹"
+    ],
+    "pages": [
+      8,
+      9,
+      2
+    ],
+    "doc_id": "4c816eeb98",
+    "tags": [
+      "new-map",
+      "cache"
+    ]
+  },
+  {
+    "id": "nm06",
+    "type": "positive",
+    "question": "Dust2 的 CT-041 战术名称是什么？",
+    "keywords": [
+      "Navi",
+      "A平台狙"
+    ],
+    "pages": [
+      60,
+      2
+    ],
+    "doc_id": "d753b42dbe",
+    "tags": [
+      "new-map",
+      "dust2"
+    ]
+  },
+  {
+    "id": "nm07",
+    "type": "positive",
+    "question": "Dust2 的 T-002 完整战术名称是什么？",
+    "keywords": [
+      "Falcons",
+      "第1.5时间出A大"
+    ],
+    "pages": [
+      111,
+      112,
+      2
+    ],
+    "doc_id": "d753b42dbe",
+    "tags": [
+      "new-map",
+      "dust2"
+    ]
+  },
+  {
+    "id": "nm08",
+    "type": "positive",
+    "question": "Inferno 的 CT-041 战术名称是什么？",
+    "keywords": [
+      "A2",
+      "双步架构"
+    ],
+    "pages": [
+      63,
+      2
+    ],
+    "doc_id": "48549ab1ab",
+    "tags": [
+      "new-map",
+      "inferno"
+    ]
+  },
+  {
+    "id": "nm09",
+    "type": "positive",
+    "question": "Inferno 的 T-075 战术名称是什么？",
+    "keywords": [
+      "双架三架",
+      "runboost"
+    ],
+    "pages": [
+      233,
+      234,
+      235,
+      236,
+      237,
+      238,
+      2
+    ],
+    "doc_id": "48549ab1ab",
+    "tags": [
+      "new-map",
+      "inferno"
+    ]
+  },
+  {
+    "id": "nm10",
+    "type": "positive",
+    "question": "Nuke 的 CT-001 战术名称是什么？",
+    "keywords": [
+      "黑豹",
+      "重铁板"
+    ],
+    "pages": [
+      6,
+      2
+    ],
+    "doc_id": "d08ff789b8",
+    "tags": [
+      "new-map",
+      "nuke"
+    ]
+  },
+  {
+    "id": "nm11",
+    "type": "positive",
+    "question": "Nuke 的 T-002 战术名称是什么？",
+    "keywords": [
+      "LVG",
+      "内场提速"
+    ],
+    "pages": [
+      53,
+      54,
+      2
+    ],
+    "doc_id": "d08ff789b8",
+    "tags": [
+      "new-map",
+      "nuke"
+    ]
+  },
+  {
+    "id": "nm12",
+    "type": "negative",
+    "question": "Dust2 的 CT-999 战术使用什么道具？",
+    "keywords": [],
+    "pages": [],
+    "doc_id": "d753b42dbe",
+    "tags": [
+      "new-map",
+      "dust2"
+    ]
+  }
 ]

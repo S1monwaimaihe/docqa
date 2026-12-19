@@ -4,6 +4,7 @@ from pathlib import Path
 from huggingface_hub import try_to_load_from_cache
 from sentence_transformers import SentenceTransformer
 
+from auth import UserStore
 from constants import EMBED_MODEL
 from entries import ENTRY_SCHEMA_VERSION, group_entries
 from images import backfill_source_paths
@@ -49,6 +50,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="将 PDF 解析、向量化并写入 Qdrant / 重建条目级父块")
     parser.add_argument("--pdf", default=str(DEFAULT_PDF), help="PDF 文件路径")
     parser.add_argument("--doc-id", default=DEFAULT_DOC_ID, help="文档 ID（默认 anubis）")
+    parser.add_argument("--owner", default="legacy", help="归属用户 ID/用户名（默认 legacy，首个注册账号会接管）")
     parser.add_argument(
         "--recreate",
         action="store_true",
@@ -77,6 +79,16 @@ def main() -> None:
     pdf_path = Path(args.pdf)
     if not pdf_path.exists():
         raise SystemExit(f"找不到 PDF: {pdf_path}")
+    owner_id = args.owner
+    if owner_id != "legacy":
+        users = UserStore()
+        try:
+            user = users.get_user(owner_id) or users.get_by_username(owner_id)
+        finally:
+            users.close()
+        if user is None:
+            raise SystemExit(f"找不到归属用户: {args.owner}")
+        owner_id = str(user["id"])
     data = pdf_path.read_bytes()
     model = load_model()
     doc = ingest_pdf(
@@ -88,6 +100,7 @@ def main() -> None:
         save_file=False,
         replace=True,
         source_path=str(pdf_path),
+        owner_id=owner_id,
     )
     print(
         f"已入库 doc_id={doc['id']} filename={doc['filename']} "

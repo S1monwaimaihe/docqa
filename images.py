@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import shutil
 import threading
 import time
@@ -32,6 +33,9 @@ def _legacy_source_pdf(doc: dict) -> Path | None:
         candidates.append(UPLOAD_DIR / f"{doc_id}.pdf")
     filename = Path(doc.get("filename") or "").name
     if filename:
+        # 手工放入上传目录的原始文件（保留原始文件名）也应可作为源 PDF
+        if doc_id:
+            candidates.append(UPLOAD_DIR / filename)
         candidates.append(Path("data") / filename)
     for path in candidates:
         try:
@@ -220,12 +224,17 @@ def page_images(doc: dict, page: int) -> list[dict]:
                 im = _trim_uniform_border(_crop_desktop_screenshot(original))
                 width, height = im.size
                 fname = f"{idx}.jpg"
-                im.save(cdir / fname, format="JPEG", quality=85, optimize=True)
+                # 跨 worker/副本共享缓存目录：先写临时文件再原子替换，避免读到半写文件
+                tmp_full = cdir / f".{fname}.{os.getpid()}.tmp"
+                im.save(tmp_full, format="JPEG", quality=85, optimize=True)
+                os.replace(tmp_full, cdir / fname)
                 thumb_name = f"{idx}_thumb.webp"
                 thumb_w = min(THUMB_WIDTH, width)
                 thumb_h = max(1, round(height * thumb_w / width))
                 thumb = im.resize((thumb_w, thumb_h))
-                thumb.save(cdir / thumb_name, format="WEBP", quality=THUMB_QUALITY, method=4)
+                tmp_thumb = cdir / f".{thumb_name}.{os.getpid()}.tmp"
+                thumb.save(tmp_thumb, format="WEBP", quality=THUMB_QUALITY, method=4)
+                os.replace(tmp_thumb, cdir / thumb_name)
                 if thumb is not im:
                     thumb.close()
                 im.close()
@@ -238,13 +247,15 @@ def page_images(doc: dict, page: int) -> list[dict]:
                         "height": height,
                     }
                 )
-            manifest.write_text(
+            tmp_manifest = cdir / f".manifest.{os.getpid()}.tmp"
+            tmp_manifest.write_text(
                 json.dumps(
                     {"version": CACHE_VERSION, "fingerprint": fingerprint, "images": entries},
                     ensure_ascii=False,
                 ),
                 encoding="utf-8",
             )
+            os.replace(tmp_manifest, manifest)
             return entries
         except Exception:
             metrics.record_image_failure("extract")

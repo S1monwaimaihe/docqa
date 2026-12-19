@@ -17,6 +17,17 @@ class Settings(BaseSettings):
     llm_price_input_per_1m: float = 0.0
     llm_price_output_per_1m: float = 0.0
 
+    # 认证：留空时自动在注册表同目录生成/复用 .auth_secret（多 worker 共享即可）
+    auth_secret: str = ""
+    auth_cookie_secure: bool = False
+    allow_registration: bool = True
+    # 上传目录自动入库扫描间隔（秒）；0 关闭
+    upload_watch_interval: float = 10.0
+    # 目录自动入库归属用户（user_id 或用户名）；为空时归属首个管理员
+    auto_ingest_owner: str = ""
+    # 多 worker 共享指标库（默认与注册表同目录 metrics.sqlite；":memory:" 关闭共享）
+    metrics_db: str = ""
+
     # 存储与检索配置（.env 与环境变量均生效；环境变量优先）
     qdrant_url: str = "http://localhost:6333"
     qdrant_collection: str = "docqa_chunks"

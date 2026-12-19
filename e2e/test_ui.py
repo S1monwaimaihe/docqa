@@ -225,3 +225,36 @@ def test_session_search_export_and_mobile(page):
     expect(page.locator("#export-md-btn")).to_be_visible()
     overflow = page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
     assert overflow <= 2
+
+
+def test_register_login_logout_ui(browser, e2e_server):
+    from playwright.sync_api import expect
+
+    context = browser.new_context(base_url=e2e_server, viewport={"width": 1280, "height": 900})
+    page = context.new_page()
+    page.set_default_timeout(10000)
+    try:
+        page.goto("/")
+        expect(page.locator("#auth-screen")).to_be_visible()
+        expect(page.locator("#app-main")).to_be_hidden()
+
+        page.click("#auth-toggle")
+        expect(page.locator("#auth-submit")).to_have_text("注册并登录")
+        page.fill("#auth-username", "newuser")
+        page.fill("#auth-password", "password123")
+        page.click("#auth-submit")
+        expect(page.locator("#app-main")).to_be_visible()
+        expect(page.locator("#user-label")).to_contain_text("newuser")
+        expect(page.locator("#doc-select")).to_contain_text("anubis-demo.pdf")
+
+        page.click("#logout-btn")
+        expect(page.locator("#auth-screen")).to_be_visible()
+        page.fill("#auth-username", "newuser")
+        page.fill("#auth-password", "wrongpass")
+        page.click("#auth-submit")
+        expect(page.locator("#auth-error")).to_contain_text("用户名或密码错误")
+        page.fill("#auth-password", "password123")
+        page.click("#auth-submit")
+        expect(page.locator("#app-main")).to_be_visible()
+    finally:
+        context.close()

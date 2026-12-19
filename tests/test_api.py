@@ -5,6 +5,7 @@ import app as app_mod
 import images
 import ingest
 import rewrite
+from auth import UserStore
 from conversation import ConversationStore
 from ingest import ingest_pdf
 from llm import LLMError
@@ -19,7 +20,7 @@ class FakeRetriever:
     def __init__(self, *args, **kwargs):
         pass
 
-    def search(self, question, doc_id=None):
+    def search(self, question, doc_id=None, owner_id=None):
         return [
             {"page": 201, "text": "T-081 非预瞄位", "score": 0.8122, "doc_id": "anubis", "filename": "anubis.pdf",
              "excerpt": "T-081 非预瞄位", "excerpt_start": 0, "excerpt_end": 8},
@@ -32,6 +33,9 @@ class FakeRetriever:
 def client(monkeypatch):
     monkeypatch.setattr(app_mod, "Retriever", FakeRetriever)
     monkeypatch.setattr(app_mod, "ConversationStore", lambda: ConversationStore(":memory:"))
+    monkeypatch.setattr(app_mod, "UserStore", lambda: UserStore(":memory:"))
+    monkeypatch.setattr(app_mod.settings, "upload_watch_interval", 0)
+    monkeypatch.setattr(app_mod.settings, "metrics_db", ":memory:")
     monkeypatch.setattr(app_mod, "chat", lambda prompt: "这是回答 [第201页]")
 
     def fake_stream(prompt):
@@ -40,6 +44,8 @@ def client(monkeypatch):
 
     monkeypatch.setattr(app_mod, "chat_stream", fake_stream)
     with TestClient(app_mod.app) as c:
+        reg = c.post("/auth/register", json={"username": "tester", "password": "password123"})
+        assert reg.status_code == 201
         yield c
 
 
@@ -63,6 +69,9 @@ def doc_client(monkeypatch, tmp_path):
 
     monkeypatch.setattr(app_mod, "Retriever", lambda *a, **k: retriever)
     monkeypatch.setattr(app_mod, "ConversationStore", lambda: ConversationStore(":memory:"))
+    monkeypatch.setattr(app_mod, "UserStore", lambda: UserStore(":memory:"))
+    monkeypatch.setattr(app_mod.settings, "upload_watch_interval", 0)
+    monkeypatch.setattr(app_mod.settings, "metrics_db", ":memory:")
     monkeypatch.setattr(app_mod, "chat", lambda prompt: "这是回答 [mini.pdf 第1页]")
 
     def fake_stream(prompt):
@@ -70,6 +79,8 @@ def doc_client(monkeypatch, tmp_path):
 
     monkeypatch.setattr(app_mod, "chat_stream", fake_stream)
     with TestClient(app_mod.app) as c:
+        reg = c.post("/auth/register", json={"username": "tester", "password": "password123"})
+        assert reg.status_code == 201
         yield c
 
 
@@ -178,7 +189,8 @@ def test_page_images_endpoints(doc_client, tmp_path):
     uploads = tmp_path / "uploads"
     data = make_pdf_with_image("CT-001 sample", size=(320, 180))
     store = app_mod.retriever.store
-    ingest_pdf(data, "img.pdf", "imgdoc", store, FakeEmbedModel(), save_file=False)
+    owner_id = doc_client.get("/auth/me").json()["id"]
+    ingest_pdf(data, "img.pdf", "imgdoc", store, FakeEmbedModel(), save_file=False, owner_id=owner_id)
     (uploads / "imgdoc.pdf").write_bytes(data)
     app_mod.retriever.refresh()
 
@@ -391,6 +403,9 @@ def test_lifespan_closes_retriever_and_conversation_store(monkeypatch):
 
     monkeypatch.setattr(app_mod, "Retriever", ClosingRetriever)
     monkeypatch.setattr(app_mod, "ConversationStore", ClosingConversations)
+    monkeypatch.setattr(app_mod, "UserStore", lambda: UserStore(":memory:"))
+    monkeypatch.setattr(app_mod.settings, "upload_watch_interval", 0)
+    monkeypatch.setattr(app_mod.settings, "metrics_db", ":memory:")
     with TestClient(app_mod.app):
         pass
     assert closed == ["retriever", "conversations"]
@@ -435,9 +450,9 @@ def test_real_rewrite_call_on_followup_and_fallback(client, monkeypatch):
     orig_search = app_mod.retriever.search
     orig_chat = app_mod.chat
 
-    def spy_search(question, doc_id=None):
+    def spy_search(question, doc_id=None, owner_id=None):
         searched.append((question, doc_id))
-        return orig_search(question, doc_id)
+        return orig_search(question, doc_id, owner_id)
 
     def spy_chat(prompt):
         answer_prompts.append(prompt)
@@ -498,9 +513,9 @@ def test_stream_real_rewrite_call(client, monkeypatch):
     searched = []
     orig_search = app_mod.retriever.search
 
-    def spy_search(question, doc_id=None):
+    def spy_search(question, doc_id=None, owner_id=None):
         searched.append((question, doc_id))
-        return orig_search(question, doc_id)
+        return orig_search(question, doc_id, owner_id)
 
     def fake_rewrite_chat(prompt):
         rewrite_calls.append(prompt)

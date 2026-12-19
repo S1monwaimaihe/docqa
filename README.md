@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/S1monwaimaihe/docqa/actions/workflows/ci.yml/badge.svg)](https://github.com/S1monwaimaihe/docqa/actions/workflows/ci.yml)
 
-上传/管理多个 PDF 文档，基于检索增强进行**多轮对话问答**，给出 `[文件名 第X页]` 引用并可点击回到原文高亮验证；支持命令行、FastAPI 接口（含 SSE 流式）和单页网页界面。
+上传/管理多个 PDF 文档，基于检索增强进行**多轮对话问答**，给出 `[文件名 第X页]` 引用并可点击回到原文高亮验证；支持命令行、FastAPI 接口（含 SSE 流式）和单页网页界面。支持**账号登录与多用户数据隔离**、上传目录自动入库、多 worker／多副本部署。
 
 > 本轮「多轮对话与引用验证」的完整变更说明（代码、接口、测试与评估）见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -19,7 +19,7 @@ uv run python build_index.py       # 把默认 Anubis PDF 入库到 Qdrant（doc
 uv run uvicorn app:app --host 127.0.0.1 --port 8000
 ```
 
-浏览器打开 http://127.0.0.1:8000 即可选择/上传文档并提问。默认连接 `QDRANT_URL=http://localhost:6333`；`QDRANT_URL`、`QDRANT_COLLECTION`、`DOCQA_REGISTRY`、`USE_QUERY_REWRITE`、`USE_RERANKER` 均可在 `.env` 或环境变量中覆盖（环境变量优先）。不想用 Docker 时也可设 `QDRANT_URL=data/qdrant_local` 使用 Qdrant 嵌入式本地目录（仅适合临时调试）。
+浏览器打开 http://127.0.0.1:8000，**首次使用先注册账号**：首个注册账号自动成为管理员并接管升级前已有的文档与会话；后续账号的文档、会话、检索与图片互相隔离。登录后可上传 PDF 提问；也可直接把 PDF 丢进 `data/uploads/`，服务默认每 10 秒扫描并自动入库（`UPLOAD_WATCH_INTERVAL=0` 可关闭，`AUTO_INGEST_OWNER` 可指定归属用户，默认首个管理员）。默认连接 `QDRANT_URL=http://localhost:6333`；`QDRANT_URL`、`QDRANT_COLLECTION`、`DOCQA_REGISTRY`、`USE_QUERY_REWRITE`、`USE_RERANKER` 均可在 `.env` 或环境变量中覆盖（环境变量优先）。不想用 Docker 时也可设 `QDRANT_URL=data/qdrant_local` 使用 Qdrant 嵌入式本地目录（仅适合临时调试）。
 
 ### Docker 运行
 
@@ -38,7 +38,10 @@ docker compose exec docqa uv run --no-sync python build_index.py
 ```
 
 - `HF_ENDPOINT` 默认指向 hf-mirror；直连 HuggingFace 正常时可去掉。模型缓存保存在 `docqa-models` 卷，容器重启不会重新下载。
-- 上传的 PDF 存放在 `data/uploads/`，文档注册表在 `data/registry.sqlite`（SQLite）；Qdrant 数据在 `qdrant-data` 卷。
+- 上传的 PDF 存放在 `data/uploads/`，文档注册表在 `data/registry.sqlite`（SQLite）；Qdrant 数据在 `qdrant-data` 卷；多 worker 共享指标库默认为 `data/metrics.sqlite`，认证签名密钥自动生成在 `data/.auth_secret`（也可用 `AUTH_SECRET` 环境变量显式指定，务必多副本共享同一值或同一 `data/` 卷）。
+> **SQLite 与 Docker Desktop（Windows）注意事项**：`data/` 通过 bind mount 同时挂给容器时，SQLite 的 WAL 共享内存不能安全跨 Windows/Linux 两个内核共享；**不要在 `docqa` 容器运行时从宿主机直接运行会写 `data/registry.sqlite` 的命令**（`eval.py`、`build_index.py`、`watcher.py`、`scripts/restore.py` 等），否则可能出现丢失更新/表结构不一致。Docker 部署请先 `docker compose stop docqa` 再执行宿主机脚本（执行完 `docker compose up -d docqa`），或在容器内执行（`docker compose exec docqa uv run --no-sync ...`；`fixtures/` 未打进镜像时需临时挂载或先复制）。`scripts/backup.py` 涉及读一致快照，也建议按同样方式执行。
+
+- 多 worker：compose 默认 `WEB_CONCURRENCY=1`，可设 `WEB_CONCURRENCY=2`（或更多）启动多个 uvicorn worker；索引失效通过 SQLite `index_epoch` 跨进程同步、上传目录监听用 SQLite 租约选主、指标按 worker 快照聚合到 `/metrics`、图片缓存原子写支持共享卷。注意每个 worker 独立加载 embedding 模型，内存约为单 worker 的 N 倍。
 - 健康检查：`curl http://localhost:8000/health` → `{"status":"ok","chunks":698,"page_chunks":441,"entries":257}`（`chunks` 为总向量块，`page_chunks`/`entries` 拆分页块与条目父块）。
 - 镜像约 **2.2 GB**：`pyproject.toml` 通过 `[[tool.uv.index]]` + `[tool.uv.sources]` 把 torch 固定为 PyTorch CPU 索引（`2.15.0+cpu`），避免拉取十几 GB 的 CUDA 依赖；`uv` 缓存使用 BuildKit cache mount，不写入镜像层（需 BuildKit，Docker Desktop 默认开启）。
 - Qdrant 使用 `qdrant/qdrant:v1.20.4`；若 Docker Hub 直连不通，可先从镜像源拉取并 tag（例如 `docker pull docker.1ms.run/qdrant/qdrant:latest; docker tag docker.1ms.run/qdrant/qdrant:latest qdrant/qdrant:v1.20.4`）。
@@ -47,29 +50,29 @@ docker compose exec docqa uv run --no-sync python build_index.py
 
 ```powershell
 uv run ruff check .             # 代码检查（E/F/I 规则）
-uv run mypy                     # 类型检查（11 个生产模块，check_untyped_defs）
+uv run mypy                     # 类型检查（22 个生产/评估/脚本模块，check_untyped_defs）
 $env:QDRANT_TEST_URL="http://localhost:6333"; uv run pytest -q
-# 109 passed（含 1 个真实 Qdrant 集成测试）；未设置 QDRANT_TEST_URL 时为 108 passed, 1 skipped
-uv run pytest -q e2e --no-cov   # Playwright 前端 E2E（6 passed，需本机 Chrome；可用 E2E_BROWSER_CHANNEL 指定）
-uv run python eval.py           # 单轮评估集 62 题（54 正例 + 8 负例，anubis / orion / Mirage + 3 跨文档题），写 data/eval_report.json
+# 128 passed（含 1 个真实 Qdrant 集成测试）；未设置 QDRANT_TEST_URL 时为 127 passed, 1 skipped
+uv run pytest -q e2e --no-cov   # Playwright 前端 E2E（7 passed，含注册/登录/登出；需本机 Chrome；可用 E2E_BROWSER_CHANNEL 指定）
+uv run python eval.py           # 单轮评估集 74 题（65 正例 + 9 负例，覆盖 anubis / orion / Mirage + 5 张新地图 ancient/cache/dust2/inferno/nuke + 跨文档题），写 data/eval_report.json
 uv run python eval.py --repeat 3  # 每题采样 3 次，输出 pass_rate/通过率均值（单轮）
 uv run python eval.py --multiturn  # 多轮改写评估集 8 题，写 data/eval_multiturn_report.json
 ```
 
-持续集成：`.github/workflows/ci.yml` 在每次 push / PR 到 `main` 时启动 `qdrant/qdrant:v1.20.4` service，执行 `uv sync --frozen` → `uv run ruff check .` → `uv run mypy` → `uv run pytest -q --cov=. --cov-fail-under=80` → Playwright E2E `uv run pytest -q e2e --no-cov`（dummy `DEEPSEEK_API_KEY`、不调用真实模型；覆盖率门槛 80%，当前 85.8%，CI 门槛已提至 85%）。
+持续集成：`.github/workflows/ci.yml` 在每次 push / PR 到 `main` 时启动 `qdrant/qdrant:v1.20.4` service，执行 `uv sync --frozen` → `uv run ruff check .` → `uv run mypy` → `uv run pytest -q --cov=. --cov-fail-under=85` → Playwright E2E `uv run pytest -q e2e --no-cov`（dummy `DEEPSEEK_API_KEY`、不调用真实模型；覆盖率门槛 85%，当前 85.4%，mypy 覆盖 22 个文件）。
 
 **前端 E2E（`e2e/`）**：`tests/e2e/mock_app.py` 启动真实 FastAPI 应用（仅把 Retriever / LLM / 改写替换为确定性桩），Playwright 在真实 Chrome 中覆盖：首屏文档加载与引用弹层 `<mark>` 高亮、复制回答、多轮追问改写提示、历史会话回放与引用恢复、会话重命名/删除、上传进度与文档删除、停止生成及停止后继续提问。CI 若 runner 未自带 Chrome，会自动 `playwright install --with-deps chromium` 并切换浏览器。
 
-最近一次单轮评估（2026-12-18，模型 `deepseek-flash`，已扩展 Mirage + 跨文档题）：
+最近一次单轮评估（2026-12-19，模型 `deepseek-flash`，覆盖 5 张新地图 + 跨文档题）：
 
 | 指标 | 结果 |
 |---|---|
-| 题量 | **62 题**（54 正例 = 原 37 anubis/orion + 14 Mirage + 3 跨文档；8 负例） |
-| 正例 / 负例通过 | **54/54、8/8**（errors 0） |
-| 引用页图片校验 | images_checked 50 / image_issues 0 |
-| 平均延迟 | 5.98 s（受上游网络波动影响） |
-| 平均 tokens | prompt 641 / completion 381（62 题合计 39759 / 23634） |
-| 与 W2 全文基线相比 | prompt 约 19.7k → 707（约 -96%，原 45 题时；新增短题拉低均值） |
+| 题量 | **74 题**（65 正例 = 原 37 anubis/orion + 14 Mirage + 3 跨文档 + 11 新地图 ancient/cache/dust2/inferno/nuke；9 负例） |
+| 正例 / 负例通过 | **65/65、9/9**（errors 0） |
+| 引用页图片校验 | images_checked 60 / image_issues 0 |
+| 平均延迟 | 7.25 s（受上游网络波动与长回答影响） |
+| 平均 tokens | prompt 635 / completion 395（74 题合计 46979 / 29261） |
+| 与 W2 全文基线相比 | prompt 约 19.7k → 635（约 -97%，但新评估集含短题与不同题量，仅作量级参考） |
 
 > 评估集维护：`q26` 原关键词 `1人烟火` 会误杀「1人**购买**烟火」，已改为 `["烟火","半甲"]`；同时为 q04/q05/q06/q07/q13/q16/q21/q23/q25/q27/q29/q30/q32 及多轮 m01/m03/m08 增加同义表述/拆分关键词容错，评估匹配统一 NFKC 全半角、忽略空白/连字符/下划线/逗号；拒答短语扩展为常见同义表达。`q21` 原题「用哪两颗闪来清中远？」与资料「两颗中远闪」语义有歧义、模型偶发拒答，题面改为「CT-011 清中远时使用什么闪？」后稳定通过（引用 `[22]`）。
 
@@ -101,9 +104,13 @@ docker compose run --rm docqa python -c "from huggingface_hub import snapshot_do
 | GET | `/` | 单页网页界面（`static/index.html`，含文档选择/上传/删除） |
 | GET | `/health` | 健康检查（进程存活），返回 `{"status":"ok","chunks":总数,"page_chunks":页块数,"entries":条目父块数}` |
 | GET | `/ready` | 就绪检查：Qdrant + SQLite 均可用返回 200 `{"status":"ready","chunks":...,"page_chunks":...,"entries":...}`，否则 503 |
-| GET | `/metrics` | Prometheus 文本指标：请求计数、请求耗时 summary + 直方图桶（`histogram_quantile` 分位）、慢请求（≥2s）计数、`docqa_chunks/docqa_entries/docqa_documents/docqa_sessions`、LLM 成功/失败次数与 prompt/completion tokens、估算 USD 成本、图片提取失败计数、运行时长（单 worker 进程内统计） |
-| GET | `/documents` | 文档列表 `{"documents": [{"id", "filename", "pages", "chunks", "created_at"}]}` |
-| POST | `/documents` | multipart 上传 PDF（字段 `file`），同步解析/向量化入库；201 / 400 / 409（重复）/ 413（>50MB） |
+| GET | `/metrics` | Prometheus 文本指标：请求计数、请求耗时 summary + 直方图桶、慢请求（≥2s）、`docqa_chunks/docqa_entries/docqa_documents/docqa_sessions`、LLM 成功/失败与 tokens/估算 USD 成本、图片失败、目录监听入库/失败计数、运行时长；多 worker 时聚合各 worker 共享 SQLite 快照（搜索路径本身免鉴权，供 Prometheus 抓取） |
+| POST | `/auth/register` | `{"username","password"}` 注册并登录（201，返回 `token`/`user` 并设置 HttpOnly Cookie；首个用户为管理员并接管无主文档/会话；重复 409，校验失败 400，关闭注册后 403） |
+| POST | `/auth/login` | 登录（返回 `token`/`user` + Cookie；错误 401） |
+| POST | `/auth/logout` | 清除登录 Cookie |
+| GET | `/auth/me` | 当前登录用户信息（需登录） |
+| GET | `/documents` | 当前用户文档列表 `{"documents": [{"id", "filename", "pages", "chunks", "created_at"}]}` |
+| POST | `/documents` | multipart 上传 PDF（字段 `file`），同步解析/向量化入库并归属当前用户；201 / 400 / 409（同用户重复）/ 413（>50MB） |
 | DELETE | `/documents/{doc_id}` | 删除文档及 Qdrant 中全部向量与上传文件，204 |
 | GET | `/documents/{doc_id}/pages/{page}` | 返回整页原文 `{"doc_id","filename","page","text"}`，供引用高亮弹层使用；文档/页不存在返回 404 |
 | GET | `/documents/{doc_id}/pages/{page}/images` | 返回该页内嵌图片清单 `{"doc_id","page","images":[{"index","width","height","url","thumb_url"}]}`；无源 PDF/无图片时返回空列表，文档不存在 404 |
@@ -116,10 +123,10 @@ docker compose run --rm docqa python -c "from huggingface_hub import snapshot_do
 | POST | `/ask` | `{"question": "...", "doc_id": null, "session_id": null}` → `{"answer", "sources", "session_id", "rewritten_query"}`；`sources` 含 `page/pages/entry_code/entry_title/score/vector_score/fusion_score/rerank_score/doc_id/filename/excerpt/excerpt_start/excerpt_end`（多页条目的 `pages` 为页码列表，`page` 为命中页） |
 | POST | `/ask/stream` | SSE 流式：有 `session_id` 时先 `event: query`（含 `rewritten_query`）→ `event: sources` → 多次 `data: {"delta": "..."}` → `event: done` |
 
-- `doc_id` 可选：不传 = 检索全部文档；传入不存在文档返回 404。
+- 除 `/`、`/health`、`/ready`、`/metrics`、`/auth/register`、`/auth/login`、`/auth/logout` 与静态资源外，所有 `/documents*`、`/sessions*`、`/ask*`、`/auth/me` 都需要登录：支持 `Authorization: Bearer <token>` 或登录接口设置的 HttpOnly Cookie `docqa_token`；未登录/失效返回 401。任何跨用户文档/会话/图片/提问均按不存在返回 404（避免资源存在性泄露）。
 - `session_id` 可选：不传保持无状态单轮；传入时第一轮不调用改写，后续轮取最近 3 轮（6 条消息）用 LLM 改写为独立问题，改写失败/超长自动回退原问题（`USE_QUERY_REWRITE=0` 可关闭）。
 - 多轮只把「改写后的问题 + top-4 检索块」送入最终回答 Prompt，不拼接历史对话，token 不随轮次膨胀。
-- 上传文档 ID 取文件内容 sha256 前 10 位（同内容重复上传返回 409）。
+- 上传文档 ID 取文件内容 sha256 前 10 位；同一用户重复上传相同内容返回 409。多用户上传相同内容时，后注册用户会自动得到带后缀的唯一 `doc_id`（如 `<sha10>-<user6>`），向量/图片/上传文件互不覆盖。
 - **相关度字段**：`score` 为最终排序分（未重排时 = `fusion_score` 即 RRF 融合分，开启重排时 = `rerank_score`），保证来源顺序与 `score` 单调一致；`vector_score` 为 Qdrant 向量余弦相似度（含编号 +0.5 加权）；前端来源 chip 显示“综合分”，悬停可见向量相似度。
 - **索引元数据与重建**：`embed_model / embed_dim / schema_version` 记录在 `registry.sqlite` 的 `index_meta` 表，启动时校验 Qdrant 集合维度与元数据；更换 embedding 模型/维度会直接报错并提示执行 `uv run python build_index.py --recreate`（清空当前 Qdrant 集合、文档注册表与元数据，**会话记录保留**，需重新入库文档）。另记录 `entry_schema_version`（当前 `1`，定义在 `entries.py` 的 `ENTRY_SCHEMA_VERSION`）：修改条目切块/文本规则时递增；`upsert_entries` 与 `--rebuild-entries` 自动写入，应用启动时若索引值与当前代码不一致会记录 warning 并提示执行 `uv run python build_index.py --rebuild-entries`。
 - **写入一致性**：入库/删除若 Qdrant 或 SQLite 任一步失败，会回滚旧向量与注册表并记录异常；payload 索引创建失败记录 warning 不静默吞掉；服务退出时关闭 Qdrant 客户端与两个 SQLite 连接。
@@ -138,16 +145,18 @@ docker compose run --rm docqa python -c "from huggingface_hub import snapshot_do
 ## 稳健性与数据迁移
 
 - **服务端停止生成**：`/ask/stream` 改为 async SSE 生成器，通过 `anyio.to_thread` 逐块推进同步 `chat_stream`；每块前与落库前检查 `request.is_disconnected()`，客户端断开或任务被取消时立即返回，**不执行 `add_turn`**；新增中途断开与末块后断开单测，确保“停止的回合不落库”。
-- **SQLite schema 迁移**：`DocumentStore` 与 `ConversationStore` 共用 `schema_meta(component, version)` 记录各自版本；`document_store` 当前 v2（新增 `documents.source_path`，旧库自动 `ALTER TABLE` 并保留数据），`conversation_store` 当前 v1（兼容旧库补 `updated_seq` 列）；连接统一 `WAL` + `busy_timeout=5000ms`，旧库启动自动迁移，有旧库迁移单测。
-- **单 worker 说明**：当前检索块列表 / BM25 索引与 `/metrics` 指标均在单进程内存中，图片缓存为本地目录；适用单 worker 部署（Docker 默认）。若要多 worker/多副本，需要把索引状态与缓存失效外置或加广播通知，否则一个 worker 的文档上传/删除不会刷新其他 worker。
+- **SQLite schema 迁移**：`DocumentStore`、`ConversationStore`、`UserStore` 与 `schema_meta(component, version)` 记录各自版本；`document_store` 当前 v3（`documents.source_path` + `owner_id` + `(owner_id, sha256)` 唯一 + 目录监听状态/服务租约表），`conversation_store` 当前 v2（`sessions.owner_id`），`user_store` 当前 v1（账号表）；连接统一 `WAL` + `busy_timeout=5000ms`，旧库启动自动迁移并保留数据（旧文档/旧会话归属 `legacy`，首个注册账号自动接管），有逐版本迁移单测。
+- **认证与多用户隔离**：密码使用 PBKDF2-HMAC-SHA256（210k 迭代 + 随机盐）存储；登录签发 HMAC-SHA256 无状态令牌（默认 7 天，支持 HttpOnly Cookie 与 Bearer），`AUTH_SECRET` 可在多 worker/副本间共享，未设置时自动生成并复用 `data/.auth_secret`。文档注册表/向量检索/页面原文/图片接口/会话与消息均按 `owner_id` 过滤和校验归属；首个注册用户为管理员并接管升级前的无主数据，其他用户无法读取、提问、删除或推测他人的文档与会话（跨用户统一 404）。`ALLOW_REGISTRATION=0` 可关闭新用户注册。
+- **多 worker / 多副本**：删除“单 worker 限制”。索引变更写入共享 SQLite `index_meta.index_epoch`，每个 worker 在检索/健康检查前比较 epoch 并按需重建进程内 chunks/BM25/entries 缓存（无广播依赖，秒级生效）；`data/images` 图片缓存以临时文件 + `os.replace` 原子写入，可放共享卷；目录监听用 `services_locks` 租约跨进程选主；`/metrics` 通过共享 SQLite 的 worker 快照聚合，进程退出清理自身行，超过 5 分钟未更新的陈旧 worker 快照会被忽略；认证密钥共享即可跨 worker 验签。`WEB_CONCURRENCY=N` 可启用多 worker（embedding 模型每 worker 各加载一份，注意内存），多副本容器共享 `data/` 卷即可。
+- **上传目录自动入库**：`watcher.py` 的后台线程默认每 `UPLOAD_WATCH_INTERVAL`（10s）扫描 `data/uploads/*.pdf`，按文件大小+mtime+sha256 去重并记录到 `upload_watch_state`（`imported/duplicate/canonical/invalid/error`）；已入库规范副本（`{doc_id}.pdf`）按文件名直接跳过，不重复读取大文件；不存在的编号/重复内容不会重复入库；文档被删除后原投放文件保留在目录中也不会被反复重导入（重新触碰文件 mtime 后才会再次视为新投放）。多 worker 用 `service_locks` 租约只让一个进程扫描，入库前逐个文件续租，完成后刷新检索并累加 `docqa_watcher_ingested_total` / `docqa_watcher_errors_total`。默认归属首个管理员（未注册时 `legacy`，由首个账号接管），可用 `AUTO_INGEST_OWNER=<user_id/用户名>` 指定；`UPLOAD_WATCH_INTERVAL=0` 关闭；也可手动执行 `uv run python watcher.py --once`。
 - **容器健康检查**：compose 的 `docqa` healthcheck 已从 `/health` 改为 `/ready`（同时检查 Qdrant 与 SQLite），避免存储异常时容器仍显示 healthy。
 
 ## 工程与上线
 
-- **版本与发布**：项目/镜像版本 `0.2.0`（`docker-compose.yml` 使用 `docqa:0.2.0`）；新增 `LICENSE`（MIT）与 `.github/dependabot.yml`（github-actions / docker / uv 每周更新）；`.github/workflows/docker-publish.yml` 在推送 `v*` tag（或手动触发）时构建镜像 → Trivy 扫描 HIGH/CRITICAL（`ignore-unfixed`，有阻断项则失败）→ 推送 GHCR（`ghcr.io/<owner>/docqa:<tag>` 与 `sha-<短SHA>`）。发布：`git tag v0.2.0 && git push origin v0.2.0`。
-- **备份与恢复**：`uv run python scripts/backup.py --out backups/YYYYMMDD` 备份 `data/*.sqlite`（SQLite online backup API）、`data/uploads/*`、`data/*.pdf`（内置源 PDF）与 Qdrant 集合快照（下载后自动清理 Qdrant 端临时快照），生成带 SHA256/size 的 `manifest.json`，不备份可重建的 `data/images`；恢复前先停止 `docqa` 容器：`uv run python scripts/restore.py backups/YYYYMMDD --recreate-qdrant --clean-uploads`（`--skip-qdrant` 仅恢复本地数据），Qdrant 通过 `snapshots/upload?priority=snapshot` 恢复。
+- **版本与发布**：项目/镜像版本 `0.3.0`（`docker-compose.yml` 使用 `docqa:0.3.0`；历史版本 `v0.2.0` 已发布到 GHCR）；新增 `LICENSE`（MIT）与 `.github/dependabot.yml`（github-actions / docker / uv 每周更新）；`.github/workflows/docker-publish.yml` 在推送 `v*` tag（或手动触发）时构建镜像 → Trivy 扫描 HIGH/CRITICAL（`ignore-unfixed`，有阻断项则失败）→ 推送 GHCR（`ghcr.io/<owner>/docqa:<tag>` 与 `sha-<短SHA>`）。发布：`git tag v0.3.0 && git push origin v0.3.0`。
+- **备份与恢复**：Docker 部署请先停 `docqa` 容器（或把命令放到容器内执行）再运行：`uv run python scripts/backup.py --out backups/YYYYMMDD` 备份 `data/*.sqlite`（SQLite online backup API）、`data/uploads/*`、`data/*.pdf`（内置源 PDF）与 Qdrant 集合快照（下载后自动清理 Qdrant 端临时快照），生成带 SHA256/size 的 `manifest.json`，不备份可重建的 `data/images`；恢复前先停止 `docqa` 容器：`uv run python scripts/restore.py backups/YYYYMMDD --recreate-qdrant --clean-uploads`（`--skip-qdrant` 仅恢复本地数据），Qdrant 通过 `snapshots/upload?priority=snapshot` 恢复。
 - **观测指标**：`/metrics` 新增 `docqa_entries`、请求耗时直方图桶与 `docqa_slow_requests_total`、`docqa_llm_requests_total{status}`、`docqa_llm_prompt_tokens_total`、`docqa_llm_completion_tokens_total`、`docqa_llm_estimated_cost_usd_total`、`docqa_image_failures_total{kind}`；设置 `LLM_PRICE_INPUT_PER_1M` / `LLM_PRICE_OUTPUT_PER_1M`（USD / 1M tokens）后成本估算生效，未配置则为 0。LLM 成功调用自动累计 token，失败调用记 `status="error"`。
-- **类型与门槛**：mypy 覆盖扩至 19 个文件（新增 `eval.py`、`build_index.py`、`scripts/backup.py`、`scripts/restore.py`、`scripts/prune_images.py`）；CI 覆盖率门槛由 80% 提高到 **85%**（当前 85.83%）。Python 3.12，单 worker 部署前提见“稳健性与数据迁移”。
+- **类型与门槛**：mypy 覆盖扩至 22 个文件（`auth.py`、`watcher.py`、`proclock.py` 及既有生产/评估/脚本文件）；CI 覆盖率门槛 **85%**（当前 85.4%）。Python 3.12。
 
 ## 可观测性与前端体验
 

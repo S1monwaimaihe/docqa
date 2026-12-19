@@ -109,12 +109,15 @@ def ingest_pdf(
     save_file: bool = True,
     replace: bool = False,
     source_path: str | None = None,
+    owner_id: str = "legacy",
 ) -> dict:
     sha = hashlib.sha256(data).hexdigest()
-    existing_sha = store.find_by_sha(sha)
+    existing_sha = store.find_by_sha(sha, owner_id)
     if existing_sha and existing_sha["id"] != doc_id:
         raise DuplicateDocumentError(existing_sha["id"])
     existing_doc = store.get_document(doc_id)
+    if existing_doc and existing_doc.get("owner_id", "legacy") != owner_id:
+        raise DuplicateDocumentError(doc_id)
     if existing_doc and not replace:
         raise DuplicateDocumentError(doc_id)
     if existing_sha and existing_sha["id"] == doc_id and not replace:
@@ -141,6 +144,7 @@ def ingest_pdf(
         "chunks": len(chunks),
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "source_path": recorded_source,
+        "owner_id": owner_id,
     }
     saved = store.upsert_document(doc, chunks, vectors)
     if save_file:

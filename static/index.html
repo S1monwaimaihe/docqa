@@ -125,14 +125,51 @@
   .answer-text th { background: #f8fafc; font-weight: 600; }
   .retry-btn { margin-top: 6px; border: 1px solid #d1d5db; padding: 4px 10px; }
   .load-earlier { align-self: center; margin: 4px auto 8px; font-size: 12px; padding: 5px 10px; }
+  .topbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .user-bar { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #6b7280; flex-wrap: wrap; justify-content: flex-end; }
+  .auth-screen { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
+  .auth-screen.hidden { display: none; }
+  .auth-card { width: min(380px, 100%); background: #fff; border: 1px solid #e5e7eb; border-radius: 14px; padding: 22px 22px 18px; box-shadow: 0 10px 30px rgba(0,0,0,.06); }
+  .auth-card h2 { margin: 0 0 4px; font-size: 20px; }
+  .auth-card p { margin: 0 0 14px; color: #6b7280; font-size: 13px; line-height: 1.6; }
+  .auth-card label { display: block; font-size: 12px; color: #374151; margin: 10px 0 4px; }
+  .auth-card input { width: 100%; padding: 10px 12px; font-size: 14px; border: 1px solid #d1d5db; border-radius: 9px; outline: none; }
+  .auth-card input:focus { border-color: #2563eb; }
+  .auth-submit { width: 100%; margin-top: 16px; padding: 10px 12px; font-size: 15px; border: 0; border-radius: 10px; background: #2563eb; color: #fff; cursor: pointer; }
+  .auth-submit:disabled { opacity: .55; cursor: not-allowed; }
+  .auth-error { color: #b91c1c; font-size: 12px; margin-top: 8px; min-height: 16px; }
+  .auth-toggle { width: 100%; margin-top: 10px; border: 0; background: transparent; color: #2563eb; font-size: 13px; cursor: pointer; }
 
   @media (max-width: 600px) { .bubble { max-width: 94%; } select { min-width: 140px; } .session-search { width: 100%; } .chat-bar .ghost-btn { padding: 7px 9px; } }
 </style>
 </head>
 <body>
-<main>
-  <h1>docqa · 文档问答助手</h1>
-  <p class="sub">多文档 RAG · 多轮追问 · 引用可回到原文高亮验证</p>
+<section id="auth-screen" class="auth-screen hidden" aria-label="登录">
+  <div class="auth-card">
+    <h2 id="auth-title">登录 docqa</h2>
+    <p id="auth-desc">登录后管理自己的文档、会话与引用记录；首个注册账号将自动接管已有文档。</p>
+    <form id="auth-form" autocomplete="on">
+      <label for="auth-username">用户名</label>
+      <input id="auth-username" name="username" autocomplete="username" minlength="3" maxlength="32" placeholder="3-32 位字母/数字/下划线" required>
+      <label for="auth-password">密码</label>
+      <input id="auth-password" name="password" type="password" autocomplete="current-password" minlength="8" maxlength="128" placeholder="至少 8 位" required>
+      <div id="auth-error" class="auth-error" role="alert"></div>
+      <button id="auth-submit" class="auth-submit" type="submit">登录</button>
+    </form>
+    <button id="auth-toggle" class="auth-toggle" type="button">没有账号？注册新账号</button>
+  </div>
+</section>
+<main id="app-main" hidden>
+  <div class="topbar">
+    <div>
+      <h1>docqa · 文档问答助手</h1>
+      <p class="sub">多文档 RAG · 多轮追问 · 引用可回到原文高亮验证</p>
+    </div>
+    <div class="user-bar">
+      <span id="user-label"></span>
+      <button id="logout-btn" class="ghost-btn" type="button">退出登录</button>
+    </div>
+  </div>
 
   <section class="panel">
     <div class="doc-bar">
@@ -1308,9 +1345,93 @@ form.addEventListener("submit", async (e) => {
   await runAsk(question, true);
 });
 
-Promise.all([loadDocuments(), loadSessions()]).then(() => {
-  if (!messagesEl.querySelector(".msg")) showEmpty();
+const authScreen = document.getElementById("auth-screen");
+const appMain = document.getElementById("app-main");
+const authForm = document.getElementById("auth-form");
+const authUsername = document.getElementById("auth-username");
+const authPassword = document.getElementById("auth-password");
+const authSubmit = document.getElementById("auth-submit");
+const authError = document.getElementById("auth-error");
+const authToggle = document.getElementById("auth-toggle");
+const authTitle = document.getElementById("auth-title");
+const authDesc = document.getElementById("auth-desc");
+const userLabel = document.getElementById("user-label");
+const logoutBtn = document.getElementById("logout-btn");
+let authMode = "login";
+let appBooted = false;
+
+function setAuthMode(mode) {
+  authMode = mode;
+  const isLogin = mode === "login";
+  authTitle.textContent = isLogin ? "登录 docqa" : "注册新账号";
+  authDesc.textContent = isLogin
+    ? "登录后管理自己的文档、会话与引用记录。"
+    : ( "首个注册账号会成为管理员并接管系统里已有的文档与会话；后续账号数据相互隔离。" );
+  authSubmit.textContent = isLogin ? "登录" : "注册并登录";
+  authToggle.textContent = isLogin ? "没有账号？注册新账号" : "已有账号？返回登录";
+  authPassword.setAttribute("autocomplete", isLogin ? "current-password" : "new-password");
+  authError.textContent = "";
+}
+
+function showAuthScreen() {
+  appMain.hidden = true;
+  authScreen.classList.remove("hidden");
+  setAuthMode("login");
+  try { authUsername.focus(); } catch (_) {}
+}
+
+function showApp(user) {
+  authScreen.classList.add("hidden");
+  appMain.hidden = false;
+  userLabel.textContent = user.username + (user.role === "admin" ? "（管理员）" : "");
+  if (!appBooted) {
+    appBooted = true;
+    Promise.all([loadDocuments(), loadSessions()]).then(() => {
+      if (!messagesEl.querySelector(".msg")) showEmpty();
+    });
+  }
+}
+
+authToggle.addEventListener("click", () => setAuthMode(authMode === "login" ? "register" : "login"));
+
+authForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  authError.textContent = "";
+  authSubmit.disabled = true;
+  try {
+    const endpoint = authMode === "login" ? "/auth/login" : "/auth/register";
+    const resp = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: authUsername.value.trim(), password: authPassword.value }),
+    });
+    if (!resp.ok) throw new Error(await readError(resp));
+    authPassword.value = "";
+    location.reload();
+  } catch (err) {
+    authError.textContent = err.message || "操作失败";
+  } finally {
+    authSubmit.disabled = false;
+  }
 });
+
+logoutBtn.addEventListener("click", async () => {
+  try { await fetch("/auth/logout", { method: "POST" }); } catch (_) {}
+  location.reload();
+});
+
+async function initAuth() {
+  try {
+    const resp = await fetch("/auth/me");
+    if (resp.ok) {
+      showApp(await resp.json());
+      return;
+    }
+  } catch (_) {}
+  showAuthScreen();
+}
+
+initAuth();
 </script>
 </body>
 </html>

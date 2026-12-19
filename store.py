@@ -3,6 +3,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, cast
 
@@ -20,6 +21,7 @@ from qdrant_client.models import (
 from config import settings
 from constants import EMBED_DIM, EMBED_MODEL, INDEX_SCHEMA_VERSION
 from entries import ENTRY_SCHEMA_VERSION, entry_payload, entry_point_id
+from proclock import cross_process_lock
 
 logger = logging.getLogger("docqa.store")
 DEFAULT_COLLECTION = "docqa_chunks"
@@ -71,19 +73,23 @@ class DocumentStore:
         reg = registry_path or settings.docqa_registry
         self.registry_path = reg
         self._lock = threading.RLock()
-        if reg == ":memory:" or self.url == ":memory:":
+        memory_db = reg == ":memory:" or self.url == ":memory:"
+        if memory_db:
             self._db = sqlite3.connect(":memory:", check_same_thread=False)
         else:
             Path(reg).parent.mkdir(parents=True, exist_ok=True)
             self._db = sqlite3.connect(str(reg), timeout=10, check_same_thread=False)
-            try:
-                self._db.execute("PRAGMA journal_mode=WAL")
-            except sqlite3.Error:
-                pass
         self._db.row_factory = sqlite3.Row
-        with self._lock:
-            self._db.execute("PRAGMA busy_timeout=5000")
-            self._migrate_registry()
+        lock_ctx = nullcontext() if memory_db else cross_process_lock(f"{reg}.init")
+        with lock_ctx:
+            if not memory_db:
+                try:
+                    self._db.execute("PRAGMA journal_mode=WAL")
+                except sqlite3.Error:
+                    pass
+            with self._lock:
+                self._db.execute("PRAGMA busy_timeout=5000")
+                self._migrate_registry()
         self.ensure_collection(verify_index=verify_index)
 
     # ---------- 注册表 schema 迁移 ----------
@@ -128,6 +134,53 @@ class DocumentStore:
                 "INSERT OR REPLACE INTO schema_meta(component, version) VALUES ('document_store', 2)"
             )
             self._db.commit()
+        if version < 3:
+            # v3：文档增加 owner_id 并改为 (owner_id, sha256) 唯一；同内容可由不同用户各自入库
+            cols = {r["name"] for r in self._db.execute("PRAGMA table_info(documents)").fetchall()}
+            has_source = "source_path" in cols
+            self._db.execute(
+                """CREATE TABLE IF NOT EXISTS documents_v3 (
+                    id TEXT PRIMARY KEY,
+                    filename TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    pages INTEGER NOT NULL,
+                    chunks INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    source_path TEXT,
+                    owner_id TEXT NOT NULL DEFAULT 'legacy',
+                    UNIQUE(owner_id, sha256)
+                )"""
+            )
+            source_expr = "source_path" if has_source else "NULL"
+            self._db.execute(
+                f"""INSERT OR REPLACE INTO documents_v3
+                    (id, filename, sha256, pages, chunks, created_at, source_path, owner_id)
+                    SELECT id, filename, sha256, pages, chunks, created_at, {source_expr}, 'legacy' FROM documents"""
+            )
+            self._db.execute("DROP TABLE documents")
+            self._db.execute("ALTER TABLE documents_v3 RENAME TO documents")
+            self._db.execute(
+                """CREATE TABLE IF NOT EXISTS upload_watch_state (
+                    path TEXT PRIMARY KEY,
+                    size INTEGER NOT NULL,
+                    mtime_ns INTEGER NOT NULL,
+                    sha256 TEXT,
+                    doc_id TEXT,
+                    status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )"""
+            )
+            self._db.execute(
+                """CREATE TABLE IF NOT EXISTS service_locks (
+                    name TEXT PRIMARY KEY,
+                    holder TEXT NOT NULL,
+                    expires_at REAL NOT NULL
+                )"""
+            )
+            self._db.execute(
+                "INSERT OR REPLACE INTO schema_meta(component, version) VALUES ('document_store', 3)"
+            )
+            self._db.commit()
 
     def get_index_meta(self, key: str) -> str | None:
         with self._lock:
@@ -142,6 +195,104 @@ class DocumentStore:
             self._db.execute(
                 "INSERT OR REPLACE INTO index_meta(collection, key, value) VALUES (?,?,?)",
                 (self.collection, key, value),
+            )
+            self._db.commit()
+
+    # ---------- 多 worker 索引失效（共享 SQLite 中的 epoch） ----------
+    def get_index_epoch(self) -> int:
+        raw = self.get_index_meta("index_epoch")
+        try:
+            return int(raw) if raw is not None else 0
+        except (TypeError, ValueError):
+            return 0
+
+    def _bump_epoch_locked(self) -> int:
+        row = self._db.execute(
+            "SELECT value FROM index_meta WHERE collection = ? AND key = 'index_epoch'",
+            (self.collection,),
+        ).fetchone()
+        try:
+            current = int(row["value"]) if row else 0
+        except (TypeError, ValueError):
+            current = 0
+        nxt = current + 1
+        self._db.execute(
+            "INSERT OR REPLACE INTO index_meta(collection, key, value) VALUES (?,?,?)",
+            (self.collection, "index_epoch", str(nxt)),
+        )
+        return nxt
+
+    def bump_index_epoch(self) -> int:
+        with self._lock:
+            epoch = self._bump_epoch_locked()
+            self._db.commit()
+        return epoch
+
+    # ---------- 上传目录自动入库状态 / 多 worker 服务租约 ----------
+    def watcher_get(self, path: str) -> dict | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM upload_watch_state WHERE path = ?", (path,)
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "path": row["path"],
+            "size": int(row["size"]),
+            "mtime_ns": int(row["mtime_ns"]),
+            "sha256": row["sha256"],
+            "doc_id": row["doc_id"],
+            "status": row["status"],
+            "updated_at": row["updated_at"],
+        }
+
+    def watcher_mark(
+        self,
+        path: str,
+        size: int,
+        mtime_ns: int,
+        *,
+        sha256: str | None = None,
+        doc_id: str | None = None,
+        status: str = "seen",
+    ) -> None:
+        with self._lock:
+            self._db.execute(
+                """INSERT INTO upload_watch_state(path, size, mtime_ns, sha256, doc_id, status, updated_at)
+                   VALUES (?,?,?,?,?,?,?)
+                   ON CONFLICT(path) DO UPDATE SET
+                     size=excluded.size, mtime_ns=excluded.mtime_ns, sha256=excluded.sha256,
+                     doc_id=excluded.doc_id, status=excluded.status, updated_at=excluded.updated_at""",
+                (
+                    path,
+                    int(size),
+                    int(mtime_ns),
+                    sha256,
+                    doc_id,
+                    status,
+                    time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()),
+                ),
+            )
+            self._db.commit()
+
+    def acquire_lease(self, name: str, holder: str, ttl_seconds: float = 30.0) -> bool:
+        """跨 worker 抢租约（SQLite 原子 upsert）；成功返回 True。"""
+        now = time.time()
+        expires = now + max(1.0, ttl_seconds)
+        with self._lock:
+            cur = self._db.execute(
+                """INSERT INTO service_locks(name, holder, expires_at) VALUES (?,?,?)
+                   ON CONFLICT(name) DO UPDATE SET holder=excluded.holder, expires_at=excluded.expires_at
+                   WHERE service_locks.expires_at < ? OR service_locks.holder = ?""",
+                (name, holder, expires, now, holder),
+            )
+            self._db.commit()
+            return cur.rowcount > 0
+
+    def release_lease(self, name: str, holder: str) -> None:
+        with self._lock:
+            self._db.execute(
+                "DELETE FROM service_locks WHERE name = ? AND holder = ?", (name, holder)
             )
             self._db.commit()
 
@@ -224,10 +375,15 @@ class DocumentStore:
                         raise
                     time.sleep(1)
         if not self.client.collection_exists(self.collection):
-            self.client.create_collection(
-                self.collection,
-                vectors_config=VectorParams(size=EMBED_DIM, distance=models.Distance.COSINE),
-            )
+            try:
+                self.client.create_collection(
+                    self.collection,
+                    vectors_config=VectorParams(size=EMBED_DIM, distance=models.Distance.COSINE),
+                )
+            except Exception:
+                # 多 worker 同时启动时可能并发创建集合，只要集合最终存在即可继续
+                if not self.client.collection_exists(self.collection):
+                    raise
         if verify_index:
             size = self._collection_vector_size()
             if size is not None and size != EMBED_DIM:
@@ -249,19 +405,23 @@ class DocumentStore:
                 self.client.delete_collection(self.collection)
             self._db.execute("DELETE FROM index_meta WHERE collection = ?", (self.collection,))
             self._db.execute("DELETE FROM documents")
+            self._db.execute("DELETE FROM upload_watch_state")
             self._db.commit()
         self.ensure_collection(verify_index=True)
+        self.bump_index_epoch()
 
     # ---------- 文档注册表 ----------
     @staticmethod
     def _doc(row: sqlite3.Row) -> dict:
+        keys = row.keys()
         return {
             "id": row["id"],
             "filename": row["filename"],
             "pages": row["pages"],
             "chunks": row["chunks"],
             "created_at": row["created_at"],
-            "source_path": row["source_path"] if "source_path" in row.keys() else None,
+            "source_path": row["source_path"] if "source_path" in keys else None,
+            "owner_id": row["owner_id"] if "owner_id" in keys else "legacy",
         }
 
     def set_source_path(self, doc_id: str, source_path: str | None) -> bool:
@@ -273,20 +433,63 @@ class DocumentStore:
             self._db.commit()
         return cur.rowcount > 0
 
-    def list_documents(self) -> list[dict]:
+    def list_documents(self, owner_id: str | None = None) -> list[dict]:
         with self._lock:
-            rows = self._db.execute("SELECT * FROM documents ORDER BY created_at, id").fetchall()
+            if owner_id is None:
+                rows = self._db.execute("SELECT * FROM documents ORDER BY created_at, id").fetchall()
+            else:
+                rows = self._db.execute(
+                    "SELECT * FROM documents WHERE owner_id = ? ORDER BY created_at, id",
+                    (owner_id,),
+                ).fetchall()
         return [self._doc(r) for r in rows]
 
-    def get_document(self, doc_id: str) -> dict | None:
+    def get_document(self, doc_id: str, owner_id: str | None = None) -> dict | None:
         with self._lock:
             row = self._db.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        if not row:
+            return None
+        doc = self._doc(row)
+        if owner_id is not None and doc["owner_id"] != owner_id:
+            return None
+        return doc
+
+    def find_by_sha(self, sha256: str, owner_id: str | None = None) -> dict | None:
+        with self._lock:
+            if owner_id is None:
+                row = self._db.execute("SELECT * FROM documents WHERE sha256 = ?", (sha256,)).fetchone()
+            else:
+                row = self._db.execute(
+                    "SELECT * FROM documents WHERE sha256 = ? AND owner_id = ?",
+                    (sha256, owner_id),
+                ).fetchone()
         return self._doc(row) if row else None
 
-    def find_by_sha(self, sha256: str) -> dict | None:
+    def available_doc_id(self, base: str, owner_id: str) -> str:
+        """为新文档选取全局唯一 doc_id：优先内容哈希前 10 位，被其他用户占用时带用户后缀。"""
+        existing = self.get_document(base)
+        if existing is None or existing["owner_id"] == owner_id:
+            return base
+        suffix = "".join(ch for ch in owner_id[-6:] if ch.isalnum()) or "user"
+        candidate = f"{base}-{suffix}"
+        n = 2
+        while True:
+            row = self.get_document(candidate)
+            if row is None or row["owner_id"] == owner_id:
+                return candidate
+            candidate = f"{base}-{suffix}-{n}"
+            n += 1
+
+    def claim_legacy_docs(self, owner_id: str) -> int:
+        """首个账号接管升级前/目录扫描预入库的无主文档（owner_id='legacy'）。"""
         with self._lock:
-            row = self._db.execute("SELECT * FROM documents WHERE sha256 = ?", (sha256,)).fetchone()
-        return self._doc(row) if row else None
+            cur = self._db.execute(
+                "UPDATE documents SET owner_id = ? WHERE owner_id = 'legacy'", (owner_id,)
+            )
+            if cur.rowcount:
+                self._bump_epoch_locked()
+            self._db.commit()
+        return cur.rowcount
 
     # ---------- 向量写入 / 删除（失败时回滚旧点） ----------
     def _doc_filter(self, doc_id: str) -> Filter:
@@ -354,6 +557,8 @@ class DocumentStore:
                 collection_name=self.collection,
                 points_selector=models.FilterSelector(filter=self._entry_filter(doc_id)),
             )
+            self._bump_epoch_locked()
+            self._db.commit()
 
     def upsert_entries(self, doc: dict, entries: list[dict], vectors) -> int:
         """写入条目级父块（kind=entry）；失败时回滚旧条目点并抛出异常。"""
@@ -384,6 +589,7 @@ class DocumentStore:
                 raise
             if points:
                 self.set_index_meta("entry_schema_version", str(ENTRY_SCHEMA_VERSION))
+            self.bump_index_epoch()
         return len(points)
 
     def _restore_points(self, doc_id: str, old_points: list[PointStruct]) -> None:
@@ -401,8 +607,9 @@ class DocumentStore:
     def upsert_document(self, doc: dict, chunks: list[dict], vectors) -> dict:
         doc_id = doc["id"]
         sha = doc["sha256"]
+        owner_id = doc.get("owner_id") or "legacy"
         with self._lock:
-            other = self.find_by_sha(sha)
+            other = self.find_by_sha(sha, owner_id)
             if other and other["id"] != doc_id:
                 raise DuplicateDocumentError(other["id"])
             old_points = self._fetch_document_points(doc_id)
@@ -433,8 +640,9 @@ class DocumentStore:
                 raise
             try:
                 self._db.execute(
-                    "INSERT OR REPLACE INTO documents(id, filename, sha256, pages, chunks, created_at, source_path) "
-                    "VALUES (?,?,?,?,?,?,?)",
+                    "INSERT OR REPLACE INTO documents"
+                    "(id, filename, sha256, pages, chunks, created_at, source_path, owner_id) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
                     (
                         doc_id,
                         doc["filename"],
@@ -443,8 +651,10 @@ class DocumentStore:
                         doc["chunks"],
                         doc["created_at"],
                         doc.get("source_path"),
+                        owner_id,
                     ),
                 )
+                self._bump_epoch_locked()
                 self._db.commit()
             except Exception:
                 logger.exception("写入文档注册表失败，回滚向量 doc_id=%s", doc_id)
@@ -459,15 +669,16 @@ class DocumentStore:
             raise RuntimeError(f"写入后未找到文档注册信息: {doc_id}")
         return saved
 
-    def delete_document(self, doc_id: str) -> bool:
+    def delete_document(self, doc_id: str, owner_id: str | None = None) -> bool:
         with self._lock:
-            existing = self.get_document(doc_id)
+            existing = self.get_document(doc_id, owner_id)
             if not existing:
                 return False
             old_points = self._fetch_document_points(doc_id)
             self._delete_doc_points(doc_id)
             try:
                 self._db.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+                self._bump_epoch_locked()
                 self._db.commit()
             except Exception:
                 logger.exception("删除文档注册表失败，回滚向量 doc_id=%s", doc_id)
@@ -502,6 +713,11 @@ class DocumentStore:
     # ---------- 读取 / 检索 ----------
     def scroll_chunks(self, doc_id: str | None = None, include_entries: bool = False) -> list[dict]:
         flt = self._doc_filter(doc_id) if doc_id else None
+        with self._lock:
+            owners = {
+                r["id"]: r["owner_id"]
+                for r in self._db.execute("SELECT id, owner_id FROM documents").fetchall()
+            }
         chunks: list[dict] = []
         offset = None
         while True:
@@ -531,6 +747,7 @@ class DocumentStore:
                         "entry_code": pl.get("entry_code", ""),
                         "entry_title": pl.get("entry_title", ""),
                         "page_texts": pl.get("page_texts") or {},
+                        "owner_id": pl.get("owner_id") or owners.get(pl.get("doc_id", ""), "legacy"),
                     }
                 )
             if offset is None:
@@ -570,11 +787,16 @@ class DocumentStore:
         kinds: list[str] | None = None,
         exclude_kinds: list[str] | None = None,
         codes: list[str] | None = None,
+        doc_ids: list[str] | None = None,
     ) -> list[dict]:
         must: list[Any] = []
         must_not: list[Any] = []
         if doc_id:
             must.append(FieldCondition(key="doc_id", match=MatchValue(value=doc_id)))
+        elif doc_ids is not None:
+            if not doc_ids:
+                return []
+            must.append(FieldCondition(key="doc_id", match=MatchAny(any=sorted(doc_ids))))
         if codes:
             must.append(FieldCondition(key="codes", match=MatchAny(any=sorted(codes))))
         if kinds:

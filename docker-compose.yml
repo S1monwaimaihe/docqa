@@ -15,7 +15,7 @@ services:
 
   docqa:
     build: .
-    image: docqa:0.2.0
+    image: docqa:0.3.0
     container_name: docqa
     depends_on:
       - qdrant
@@ -29,6 +29,9 @@ services:
       QDRANT_COLLECTION: docqa_chunks
       USE_RERANKER: "0"
       USE_QUERY_REWRITE: "1"
+      # 多 worker：每个 worker 独立加载 embedding 模型，内存约为单 worker 的 N 倍
+      WEB_CONCURRENCY: "${WEB_CONCURRENCY:-1}"
+      UPLOAD_WATCH_INTERVAL: "${UPLOAD_WATCH_INTERVAL:-10}"
     volumes:
       # data/ 存上传的 PDF、SQLite 注册表；模型缓存在命名卷，重启不重下
       - ./data:/app/data

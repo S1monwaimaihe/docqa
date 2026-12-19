@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 
 import app as app_mod
+from auth import UserStore
 from conversation import ConversationStore
 from store import DocumentStore
 from tests.helpers import FakeEmbedModel, make_pdf_with_image
@@ -38,7 +39,7 @@ class FakeRetriever:
     def refresh(self) -> None:
         self.chunks = self.store.scroll_chunks()
 
-    def search(self, question: str, doc_id: str | None = None) -> list[dict]:
+    def search(self, question: str, doc_id: str | None = None, owner_id: str | None = None) -> list[dict]:
         chunks = self.store.scroll_chunks(doc_id) or self.store.scroll_chunks()
         if not chunks:
             return []
@@ -99,6 +100,9 @@ def fake_rewrite(question: str, history: list[dict]) -> str:
 
 app_mod.Retriever = FakeRetriever
 app_mod.ConversationStore = lambda: ConversationStore(":memory:")
+app_mod.UserStore = lambda: UserStore(":memory:")
+app_mod.settings.upload_watch_interval = 0
+app_mod.settings.metrics_db = ":memory:"
 app_mod.chat = fake_chat
 app_mod.chat_stream = fake_chat_stream
 app_mod.rewrite_question = fake_rewrite

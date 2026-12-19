@@ -1,6 +1,6 @@
 [project]
 name = "docqa"
-version = "0.2.0"
+version = "0.3.0"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.168.1",
@@ -57,12 +57,14 @@ skip_empty = true
 python_version = "3.12"
 files = [
     "app.py",
+    "auth.py",
     "build_index.py",
     "config.py",
     "constants.py",
     "conversation.py",
     "entries.py",
     "eval.py",
+    "proclock.py",
     "images.py",
     "ingest.py",
     "llm.py",
@@ -72,6 +74,7 @@ files = [
     "rag.py",
     "rewrite.py",
     "store.py",
+    "watcher.py",
     "scripts/backup.py",
     "scripts/prune_images.py",
     "scripts/restore.py",

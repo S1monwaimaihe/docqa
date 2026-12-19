@@ -13,11 +13,24 @@ class FakeStore:
     def __init__(self, hits):
         self.hits = hits
 
-    def search_dense(self, query_vector, limit=20, doc_id=None, kinds=None, exclude_kinds=None, codes=None):
+    def list_documents(self, owner_id=None):
+        docs = {}
+        for h in self.hits:
+            pl = h["payload"]
+            did = pl.get("doc_id", "")
+            if did and did not in docs:
+                docs[did] = {"id": did, "filename": pl.get("filename", ""), "owner_id": "legacy"}
+        return [d for d in docs.values() if owner_id is None or d["owner_id"] == owner_id]
+
+    def search_dense(
+        self, query_vector, limit=20, doc_id=None, kinds=None, exclude_kinds=None, codes=None, doc_ids=None
+    ):
         out = []
         for h in self.hits:
             pl = h["payload"]
             if doc_id and pl.get("doc_id") != doc_id:
+                continue
+            if doc_ids is not None and pl.get("doc_id") not in doc_ids:
                 continue
             if kinds and pl.get("kind", "detail") not in kinds:
                 continue
@@ -306,3 +319,19 @@ def test_search_reranker_reorders_candidates():
     assert got[0]["rerank_score"] == pytest.approx(9.5)
     assert got[0]["fusion_score"] > 0
     assert got[0]["vector_score"] == pytest.approx(0.1)
+
+
+def test_explicit_document_mentions_restrict_retrieval():
+    hits = [
+        make_hit("a1", 7, "CT-001 手枪局 G2 保两边", 0.9, doc_id="anubis", filename="anubis-CT&T-20261216.pdf", codes=["CT-001"]),
+        make_hit("m1", 5, "T-001 手枪局 小蜜蜂 出中夹A", 0.8, doc_id="4c816eeb98", filename="cache-ct&t-20261219.pdf", codes=["T-001"]),
+        make_hit("d1", 7, "CT-001 手枪局 小蜜蜂 放中", 0.7, doc_id="d753b42dbe", filename="dust2-ct&t-20261219.pdf", codes=["CT-001"]),
+    ]
+    r = make_retriever(hits, top_k=4)
+    only_cache = r.search("cache 的 T-001 是什么战术？")
+    assert [h["doc_id"] for h in only_cache] == ["4c816eeb98"]
+    both = r.search("anubis 和 dust2 的 CT-001 有什么不同？")
+    assert {h["doc_id"] for h in both} == {"anubis", "d753b42dbe"}
+    # 未点名文档时不做文档限制
+    general = r.search("CT-001 手枪局")
+    assert len(general) == 3

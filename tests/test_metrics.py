@@ -53,3 +53,37 @@ def test_metrics_histogram_slow_llm_cost_and_image_failures():
     assert "docqa_llm_completion_tokens_total 500000" in body
     assert "docqa_llm_estimated_cost_usd_total 2.000000" in body
     assert 'docqa_image_failures_total{kind="extract"} 1' in body
+
+
+def test_shared_metrics_aggregates_multiple_workers(tmp_path):
+    from metrics import Metrics
+
+    db = str(tmp_path / "metrics.sqlite")
+    a = Metrics()
+    b = Metrics()
+    a.attach_shared(db)
+    b.attach_shared(db)
+    try:
+        a.record("POST", "/ask", 200, 0.2)
+        b.record("POST", "/ask", 200, 3.0)
+        a.record_llm(1000, 500, ok=True)
+        b.record_llm(2000, 1000, ok=True)
+        b.record_image_failure("extract")
+        b.record_watcher()
+        text = a.render(
+            chunks=1,
+            entries=0,
+            documents=1,
+            sessions=1,
+            input_price_per_1m=1.0,
+            output_price_per_1m=1.0,
+        )
+        assert 'docqa_requests_total{method="POST",path="/ask",status="200"} 2' in text
+        assert 'docqa_slow_requests_total{path="/ask"} 1' in text
+        assert 'docqa_llm_prompt_tokens_total 3000' in text
+        assert 'docqa_llm_completion_tokens_total 1500' in text
+        assert 'docqa_image_failures_total{kind="extract"} 1' in text
+        assert "docqa_watcher_ingested_total 1" in text
+    finally:
+        a.close_shared()
+        b.close_shared()
