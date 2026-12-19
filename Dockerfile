@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 # 从官方镜像拷贝 uv 二进制，避免在 slim 里用 curl 安装
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
