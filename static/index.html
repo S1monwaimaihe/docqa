@@ -99,7 +99,34 @@
   .page-text { white-space: pre-wrap; word-break: break-word; color: #374151; }
   .page-text mark { background: #fde68a; color: #111827; padding: 1px 0; border-radius: 2px; }
   .modal-loading { color: #6b7280; }
-  @media (max-width: 600px) { .bubble { max-width: 94%; } select { min-width: 140px; } }
+
+  .session-search { min-width: 120px; width: 140px; padding: 8px 10px; font-size: 13px; border: 1px solid #d1d5db; border-radius: 9px; background: #fff; outline: none; }
+  .session-search:focus { border-color: #2563eb; }
+  .dialog-message { margin: 0 0 12px; color: #374151; white-space: pre-wrap; }
+  .dialog-input { width: 100%; padding: 10px 12px; font-size: 14px; border: 1px solid #d1d5db; border-radius: 9px; outline: none; }
+  .dialog-input:focus { border-color: #2563eb; }
+  .dialog-error { color: #b91c1c; font-size: 12px; margin-top: 6px; }
+  .dialog-error.hidden { display: none; }
+  .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+  .ghost-btn.confirm-primary { background: #2563eb; border-color: #2563eb; color: #fff; }
+  .ghost-btn.confirm-primary:hover { background: #1d4ed8; color: #fff; }
+  .ghost-btn.danger.confirm-primary { background: #dc2626; border-color: #dc2626; }
+  .ghost-btn.danger.confirm-primary:hover { background: #b91c1c; color: #fff; }
+  .answer-text p { margin: 0 0 8px; }
+  .answer-text ul, .answer-text ol { margin: 6px 0 8px; padding-left: 22px; }
+  .answer-text li { margin: 2px 0; }
+  .answer-text h3, .answer-text h4, .answer-text h5 { margin: 10px 0 6px; line-height: 1.4; }
+  .answer-text h3 { font-size: 17px; }
+  .answer-text h4 { font-size: 15px; }
+  .answer-text h5 { font-size: 14px; }
+  .table-wrap { overflow-x: auto; margin: 8px 0; }
+  .answer-text table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  .answer-text th, .answer-text td { border: 1px solid #e5e7eb; padding: 6px 8px; text-align: left; vertical-align: top; }
+  .answer-text th { background: #f8fafc; font-weight: 600; }
+  .retry-btn { margin-top: 6px; border: 1px solid #d1d5db; padding: 4px 10px; }
+  .load-earlier { align-self: center; margin: 4px auto 8px; font-size: 12px; padding: 5px 10px; }
+
+  @media (max-width: 600px) { .bubble { max-width: 94%; } select { min-width: 140px; } .session-search { width: 100%; } .chat-bar .ghost-btn { padding: 7px 9px; } }
 </style>
 </head>
 <body>
@@ -126,6 +153,9 @@
       <button id="new-chat-btn" class="ghost-btn" type="button">新对话</button>
       <button id="rename-chat-btn" class="ghost-btn" type="button" disabled>重命名</button>
       <button id="del-chat-btn" class="ghost-btn danger" type="button" disabled>删除会话</button>
+      <input id="session-search" class="session-search" type="search" placeholder="搜索会话…" aria-label="搜索会话标题">
+      <button id="export-md-btn" class="ghost-btn" type="button" disabled>导出 MD</button>
+      <button id="export-json-btn" class="ghost-btn" type="button" disabled>导出 JSON</button>
       <span id="chat-status" class="doc-status"></span>
     </div>
   </section>
@@ -168,6 +198,9 @@ const delChatBtn = document.getElementById("del-chat-btn");
 const stopBtn = document.getElementById("stop-btn");
 const chatStatus = document.getElementById("chat-status");
 const modal = document.getElementById("modal");
+const sessionSearch = document.getElementById("session-search");
+const exportMdBtn = document.getElementById("export-md-btn");
+const exportJsonBtn = document.getElementById("export-json-btn");
 const modalTitle = document.getElementById("modal-title");
 const modalBody = document.getElementById("modal-body");
 const modalClose = document.getElementById("modal-close");
@@ -180,6 +213,9 @@ let streaming = false;
 let activeController = null;
 let stopRequested = false;
 let imageGallery = null;
+let modalReturnFocus = null;
+let dialogResolver = null;
+let historyOldestId = null;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -202,24 +238,81 @@ function renderMarkdown(target, text) {
   let src = text || "";
   src = src.replace(/```[^\n`]*\n?([\s\S]*?)```/g, (_, code) => {
     blocks.push(code.replace(/\n$/, ""));
-    return "\u0000CODE" + (blocks.length - 1) + "\u0000";
+    return "\n\u0000CODE" + (blocks.length - 1) + "\u0000\n";
   });
-  let html = src
+  const escapeHtml = (s) => s
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
+    .replace(/>/g, "&gt;");
+  const inline = (raw) => escapeHtml(raw)
     .replace(/`([^`\n]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
-    .replace(/\n/g, "<br>");
-  for (let i = 0; i < blocks.length; i += 1) {
-    const code = blocks[i]
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;");
-    html = html.replace("\u0000CODE" + i + "\u0000", "<pre><code>" + code + "</code></pre>");
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  const lines = src.split("\n");
+  const out = [];
+  let i = 0;
+  const isBlockStart = (line, next) => /^\s*$/.test(line)
+    || /^\u0000CODE\d+\u0000$/.test(line.trim())
+    || /^#{1,3}\s+/.test(line)
+    || /^\s*[-*]\s+/.test(line)
+    || /^\s*\d+[.)]\s+/.test(line)
+    || (line.includes("|") && next !== undefined && /^\s*\|?\s*:?-{3,}/.test(next));
+  const splitRow = (line) => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^\s*$/.test(line)) { i += 1; continue; }
+    const codeMatch = line.trim().match(/^\u0000CODE(\d+)\u0000$/);
+    if (codeMatch) {
+      out.push("<pre><code>" + blocks[Number(codeMatch[1])].replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") + "</code></pre>");
+      i += 1;
+      continue;
+    }
+    const heading = line.match(/^(#{1,3})\s+(.+)$/);
+    if (heading) {
+      const level = Math.min(5, heading[1].length + 2);
+      out.push("<h" + level + ">" + inline(heading[2]) + "</h" + level + ">");
+      i += 1;
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        items.push("<li>" + inline(lines[i].replace(/^\s*[-*]\s+/, "")) + "</li>");
+        i += 1;
+      }
+      out.push("<ul>" + items.join("") + "</ul>");
+      continue;
+    }
+    if (/^\s*\d+[.)]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
+        items.push("<li>" + inline(lines[i].replace(/^\s*\d+[.)]\s+/, "")) + "</li>");
+        i += 1;
+      }
+      out.push("<ol>" + items.join("") + "</ol>");
+      continue;
+    }
+    if (line.includes("|") && i + 1 < lines.length && /^\s*\|?\s*:?-{3,}/.test(lines[i + 1])) {
+      const head = splitRow(line).map((c) => "<th>" + inline(c) + "</th>").join("");
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].includes("|") && !/^\s*$/.test(lines[i])) {
+        const cells = splitRow(lines[i]);
+        rows.push("<tr>" + cells.map((c) => "<td>" + inline(c) + "</td>").join("") + "</tr>");
+        i += 1;
+      }
+      out.push('<div class="table-wrap"><table><thead><tr>' + head + "</tr></thead><tbody>" + rows.join("") + "</tbody></table></div>");
+      continue;
+    }
+    const para = [line];
+    i += 1;
+    while (i < lines.length && !isBlockStart(lines[i], lines[i + 1])) {
+      para.push(lines[i]);
+      i += 1;
+    }
+    out.push("<p>" + para.map(inline).join("<br>") + "</p>");
   }
-  target.innerHTML = html;
+  target.innerHTML = out.join("");
 }
 
 async function copyText(text, button) {
@@ -444,6 +537,9 @@ function openPageImage(source, image) {
 
 function openImageGallery(cards, startIndex) {
   if (!cards || !cards.length) return;
+  if (modal.classList.contains("hidden")) {
+    modalReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
   imageGallery = {
     cards,
     index: Math.max(0, Math.min(startIndex || 0, cards.length - 1)),
@@ -451,6 +547,7 @@ function openImageGallery(cards, startIndex) {
   };
   modal.classList.remove("hidden");
   renderImageGallery();
+  try { modalClose.focus(); } catch (_) {}
 }
 
 function renderImageGallery() {
@@ -518,10 +615,12 @@ function renderImageGallery() {
 
 async function openCitation(s) {
   imageGallery = null;
+  modalReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   modalTitle.textContent = (s.filename || "文档") + " · 第" + s.page + "页";
   modalBody.innerHTML = "";
   modalBody.appendChild(el("div", "modal-loading", "加载原文…"));
   modal.classList.remove("hidden");
+  try { modalClose.focus(); } catch (_) {}
   try {
     if (!s.doc_id) throw new Error("缺少文档 ID");
     const resp = await fetch("/documents/" + encodeURIComponent(s.doc_id) + "/pages/" + encodeURIComponent(s.page));
@@ -563,14 +662,103 @@ async function openCitation(s) {
   }
 }
 
-function closeModal() {
+function closeModal(restoreFocus = true) {
   modal.classList.add("hidden");
   imageGallery = null;
+  if (dialogResolver) {
+    const resolve = dialogResolver;
+    dialogResolver = null;
+    resolve(null);
+  }
+  if (restoreFocus && modalReturnFocus) {
+    const target = modalReturnFocus;
+    modalReturnFocus = null;
+    if (target && document.contains(target)) {
+      try { target.focus(); } catch (_) {}
+    }
+  }
 }
-modalClose.addEventListener("click", closeModal);
-modal.addEventListener("click", (e) => { if (e.target === modal) closeModal(); });
+
+function openDialog({ title, message = "", inputMode = false, initialValue = "", confirmText = "确定", danger = false }) {
+  return new Promise((resolve) => {
+    if (dialogResolver) { const prev = dialogResolver; dialogResolver = null; prev(null); }
+    imageGallery = null;
+    modalReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    modalTitle.textContent = title;
+    modalBody.innerHTML = "";
+    if (message) modalBody.appendChild(el("p", "dialog-message", message));
+    let dialogInput = null;
+    let errorEl = null;
+    if (inputMode) {
+      dialogInput = document.createElement("input");
+      dialogInput.className = "dialog-input";
+      dialogInput.type = "text";
+      dialogInput.maxLength = 60;
+      dialogInput.value = initialValue || "";
+      dialogInput.setAttribute("aria-label", title);
+      modalBody.appendChild(dialogInput);
+      errorEl = el("div", "dialog-error hidden");
+      modalBody.appendChild(errorEl);
+    }
+    const actions = el("div", "dialog-actions");
+    const cancelBtn = el("button", "ghost-btn", "取消");
+    cancelBtn.type = "button";
+    const okBtn = el("button", "ghost-btn " + (danger ? "danger confirm-primary" : "confirm-primary"), confirmText);
+    okBtn.type = "button";
+    actions.appendChild(cancelBtn);
+    actions.appendChild(okBtn);
+    modalBody.appendChild(actions);
+    const finish = (value) => {
+      dialogResolver = null;
+      closeModal(true);
+      resolve(value);
+    };
+    dialogResolver = (value) => { dialogResolver = null; resolve(value); };
+    cancelBtn.addEventListener("click", () => finish(null));
+    okBtn.addEventListener("click", () => {
+      if (inputMode) {
+        const value = dialogInput.value.trim().slice(0, 60);
+        if (!value) {
+          errorEl.textContent = "标题不能为空";
+          errorEl.classList.remove("hidden");
+          dialogInput.focus();
+          return;
+        }
+        finish(value);
+        return;
+      }
+      finish(true);
+    });
+    if (dialogInput) {
+      dialogInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); okBtn.click(); }
+      });
+    }
+    modal.classList.remove("hidden");
+    try { (dialogInput || okBtn).focus(); } catch (_) {}
+  });
+}
+
+modalClose.addEventListener("click", () => closeModal(true));
+modal.addEventListener("click", (e) => { if (e.target === modal) closeModal(true); });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") { closeModal(); return; }
+  if (e.key === "Tab" && !modal.classList.contains("hidden")) {
+    const focusables = Array.from(modal.querySelectorAll(
+      'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )).filter((node) => node.offsetParent !== null);
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && (document.activeElement === first || !modal.contains(document.activeElement))) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+    return;
+  }
+  if (e.key === "Escape") { closeModal(true); return; }
   if (!imageGallery || modal.classList.contains("hidden")) return;
   const len = imageGallery.cards.length;
   if (e.key === "ArrowLeft" && len > 1) {
@@ -637,7 +825,13 @@ function renderDocChips() {
 }
 
 async function deleteDocument(doc) {
-  if (!confirm('删除文档 "' + doc.filename + '" 及其索引？')) return;
+  const ok = await openDialog({
+    title: "删除文档",
+    message: '确定删除文档 "' + doc.filename + '" 及其索引？',
+    confirmText: "删除",
+    danger: true,
+  });
+  if (!ok) return;
   docStatus.textContent = "删除中…";
   try {
     const resp = await fetch("/documents/" + encodeURIComponent(doc.id), { method: "DELETE" });
@@ -706,16 +900,99 @@ fileInput.addEventListener("change", async () => {
   }
 });
 
+function updateChatButtons() {
+  const has = Boolean(currentSessionId);
+  exportMdBtn.disabled = !has;
+  exportJsonBtn.disabled = !has;
+}
+
 function newChat() {
   currentSessionId = null;
   currentSessionTitle = "";
+  historyOldestId = null;
   sessionSelect.value = "";
   delChatBtn.disabled = true;
   renameChatBtn.disabled = true;
+  updateChatButtons();
   chatStatus.textContent = "";
   showEmpty();
   input.focus();
 }
+
+function renderSessionOptions() {
+  const query = (sessionSearch.value || "").trim().toLowerCase();
+  sessionSelect.innerHTML = '<option value="">新对话 / 选择历史会话</option>';
+  for (const s of sessions) {
+    const title = s.title || "新对话";
+    if (query && !title.toLowerCase().includes(query) && s.id !== currentSessionId) continue;
+    const opt = document.createElement("option");
+    opt.value = s.id;
+    opt.textContent = title;
+    sessionSelect.appendChild(opt);
+  }
+  if (currentSessionId && sessions.some((s) => s.id === currentSessionId)) {
+    sessionSelect.value = currentSessionId;
+  }
+}
+
+sessionSearch.addEventListener("input", () => {
+  renderSessionOptions();
+});
+
+async function exportSession(format) {
+  if (!currentSessionId || streaming) return;
+  try {
+    const resp = await fetch("/sessions/" + encodeURIComponent(currentSessionId) + "/messages");
+    if (!resp.ok) throw new Error(await readError(resp));
+    const data = await resp.json();
+    const title = (data.session && data.session.title) || "会话";
+    const messages = data.messages || [];
+    let content;
+    let filename;
+    let mime;
+    if (format === "json") {
+      content = JSON.stringify(data, null, 2);
+      filename = title + ".json";
+      mime = "application/json";
+    } else {
+      const parts = ["# " + title, ""];
+      for (const m of messages) {
+        if (m.role === "user") {
+          parts.push("## 用户", "", m.content, "");
+          if (m.rewritten_query && m.rewritten_query !== m.content) parts.push("> 检索理解为：" + m.rewritten_query, "");
+        } else {
+          parts.push("## 助手", "", m.content, "");
+          if (m.sources && m.sources.length) {
+            parts.push("引用来源：");
+            for (const src of m.sources) {
+              const pages = Array.isArray(src.pages) && src.pages.length ? src.pages : [src.page];
+              parts.push("- " + (src.filename || "文档") + " 第" + pages.join("、") + "页");
+            }
+            parts.push("");
+          }
+        }
+      }
+      content = parts.join("\n");
+      filename = title + ".md";
+      mime = "text/markdown";
+    }
+    const blob = new Blob([content], { type: mime + ";charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename.replace(/[\\/:*?"<>|]+/g, "_");
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    chatStatus.textContent = "已导出 " + format.toUpperCase();
+  } catch (err) {
+    chatStatus.textContent = "导出失败：" + err.message;
+  }
+}
+
+exportMdBtn.addEventListener("click", () => exportSession("md"));
+exportJsonBtn.addEventListener("click", () => exportSession("json"));
 
 async function loadSessions() {
   try {
@@ -723,13 +1000,7 @@ async function loadSessions() {
     if (!resp.ok) throw new Error(await readError(resp));
     const data = await resp.json();
     sessions = data.sessions || [];
-    sessionSelect.innerHTML = '<option value="">新对话 / 选择历史会话</option>';
-    for (const s of sessions) {
-      const opt = document.createElement("option");
-      opt.value = s.id;
-      opt.textContent = s.title || "新对话";
-      sessionSelect.appendChild(opt);
-    }
+    renderSessionOptions();
     const current = sessions.find((s) => s.id === currentSessionId);
     if (currentSessionId && current) {
       sessionSelect.value = currentSessionId;
@@ -743,24 +1014,68 @@ async function loadSessions() {
       delChatBtn.disabled = true;
       renameChatBtn.disabled = true;
     }
+    updateChatButtons();
   } catch (err) {
     chatStatus.textContent = "会话列表加载失败：" + err.message;
+  }
+}
+
+function makeLoadEarlierButton(sessionId) {
+  const btn = el("button", "ghost-btn load-earlier", "加载更早消息");
+  btn.type = "button";
+  btn.id = "load-earlier-btn";
+  btn.addEventListener("click", () => loadEarlierMessages(btn, sessionId));
+  return btn;
+}
+
+async function loadEarlierMessages(btn, sessionId) {
+  if (!historyOldestId || btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = "加载中…";
+  try {
+    const resp = await fetch(
+      "/sessions/" + encodeURIComponent(sessionId) + "/messages?limit=100&before_id=" + encodeURIComponent(historyOldestId)
+    );
+    if (!resp.ok) throw new Error(await readError(resp));
+    const data = await resp.json();
+    const earlier = data.messages || [];
+    if (!earlier.length) { btn.remove(); return; }
+    const oldHeight = messagesEl.scrollHeight;
+    const oldNodes = new Set(Array.from(messagesEl.children));
+    for (const m of earlier) {
+      if (m.role === "user") appendUserMessage(m.content, m.rewritten_query);
+      else appendAssistantMessage(m.content, m.sources || [], false);
+    }
+    const newNodes = Array.from(messagesEl.children).filter((node) => !oldNodes.has(node));
+    for (const node of newNodes) messagesEl.insertBefore(node, btn);
+    historyOldestId = earlier[0].id;
+    if (earlier.length < 100) btn.remove();
+    else { btn.disabled = false; btn.textContent = "加载更早消息"; }
+    messagesEl.scrollTop += messagesEl.scrollHeight - oldHeight;
+  } catch (err) {
+    btn.disabled = false;
+    btn.textContent = "加载失败，点击重试";
+    chatStatus.textContent = "加载更早消息失败：" + err.message;
   }
 }
 
 async function selectSession(sessionId) {
   if (!sessionId) { newChat(); return; }
   currentSessionId = sessionId;
+  historyOldestId = null;
   delChatBtn.disabled = false;
   renameChatBtn.disabled = false;
+  updateChatButtons();
   chatStatus.textContent = "加载会话…";
   try {
-    const resp = await fetch("/sessions/" + encodeURIComponent(sessionId) + "/messages");
+    const resp = await fetch("/sessions/" + encodeURIComponent(sessionId) + "/messages?limit=100");
     if (!resp.ok) throw new Error(await readError(resp));
     const data = await resp.json();
     currentSessionTitle = data.session.title || "";
     messagesEl.innerHTML = "";
     const msgs = data.messages || [];
+    historyOldestId = msgs.length ? msgs[0].id : null;
+    if (msgs.length === 100 && historyOldestId) messagesEl.appendChild(makeLoadEarlierButton(sessionId));
     for (const m of msgs) {
       if (m.role === "user") {
         appendUserMessage(m.content, m.rewritten_query);
@@ -769,7 +1084,8 @@ async function selectSession(sessionId) {
       }
     }
     if (!msgs.length) messagesEl.appendChild(makeEmptyHint());
-    chatStatus.textContent = (data.session.title || "会话") + " · " + msgs.length + " 条消息";
+    chatStatus.textContent = (data.session.title || "会话") + " · " + msgs.length + " 条消息"
+      + (data.messages && data.messages.length === 100 ? "（已加载最近 100 条）" : "");
     scrollBottom();
   } catch (err) {
     chatStatus.textContent = "加载会话失败：" + err.message;
@@ -787,9 +1103,14 @@ newChatBtn.addEventListener("click", () => {
 
 renameChatBtn.addEventListener("click", async () => {
   if (!currentSessionId || streaming) return;
-  const raw = prompt("会话标题（最多 60 字）", currentSessionTitle || "");
+  const raw = await openDialog({
+    title: "重命名会话",
+    inputMode: true,
+    initialValue: currentSessionTitle || "",
+    confirmText: "保存",
+  });
   if (raw === null) return;
-  const title = raw.trim().slice(0, 60);
+  const title = String(raw).trim().slice(0, 60);
   if (!title) {
     chatStatus.textContent = "标题不能为空";
     return;
@@ -819,7 +1140,13 @@ stopBtn.addEventListener("click", () => {
 
 delChatBtn.addEventListener("click", async () => {
   if (!currentSessionId || streaming) return;
-  if (!confirm("删除当前会话及全部消息？")) return;
+  const ok = await openDialog({
+    title: "删除会话",
+    message: "确定删除当前会话及全部消息？",
+    confirmText: "删除",
+    danger: true,
+  });
+  if (!ok) return;
   try {
     const resp = await fetch("/sessions/" + encodeURIComponent(currentSessionId), { method: "DELETE" });
     if (!resp.ok && resp.status !== 204) throw new Error(await readError(resp));
@@ -831,9 +1158,26 @@ delChatBtn.addEventListener("click", async () => {
   }
 });
 
-form.addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const question = input.value.trim();
+function addRetryButton(bubble, label) {
+  const retryBtn = el("button", "link-btn retry-btn", label);
+  retryBtn.type = "button";
+  retryBtn.addEventListener("click", retryLastQuestion);
+  bubble.appendChild(retryBtn);
+}
+
+function retryLastQuestion() {
+  if (streaming) return;
+  const userMsgs = messagesEl.querySelectorAll(".msg.user .bubble-text");
+  if (!userMsgs.length) return;
+  const question = (userMsgs[userMsgs.length - 1].textContent || "").trim();
+  if (!question) return;
+  const assistants = messagesEl.querySelectorAll(".msg.assistant");
+  if (assistants.length) assistants[assistants.length - 1].remove();
+  if (!messagesEl.querySelector(".msg")) showEmpty();
+  runAsk(question, false);
+}
+
+async function runAsk(question, appendUser = true) {
   if (!question || streaming) return;
 
   streaming = true;
@@ -857,7 +1201,7 @@ form.addEventListener("submit", async (e) => {
       renameChatBtn.disabled = false;
       sessionSelect.value = currentSessionId;
     }
-    userNote = appendUserMessage(question, null);
+    if (appendUser) userNote = appendUserMessage(question, null);
     assistant = appendAssistantMessage("", [], true);
     statusEl.textContent = "检索中…";
 
@@ -931,6 +1275,7 @@ form.addEventListener("submit", async (e) => {
       if (assistant) {
         assistant.textEl.classList.remove("streaming");
         assistant.bubble.appendChild(el("div", "stopped", "已停止生成"));
+        addRetryButton(assistant.bubble, "重新生成");
       }
       statusEl.textContent = "已停止生成";
     } else {
@@ -939,6 +1284,7 @@ form.addEventListener("submit", async (e) => {
         assistant.sourcesEl.innerHTML = "";
         assistant.textEl.innerHTML = "";
         assistant.textEl.appendChild(el("div", "error", "请求失败：" + err.message));
+        addRetryButton(assistant.bubble, "重试本次提问");
       } else {
         statusEl.textContent = "请求失败：" + err.message;
       }
@@ -953,6 +1299,13 @@ form.addEventListener("submit", async (e) => {
     await loadSessions();
     input.focus();
   }
+}
+
+form.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const question = input.value.trim();
+  if (!question || streaming) return;
+  await runAsk(question, true);
 });
 
 Promise.all([loadDocuments(), loadSessions()]).then(() => {

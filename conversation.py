@@ -202,17 +202,19 @@ class ConversationStore:
             arow = self._db.execute("SELECT * FROM messages WHERE id = ?", (assistant_id,)).fetchone()
         return _row_message(urow), _row_message(arow)
 
-    def list_messages(self, session_id: str, limit: int | None = None) -> list[dict]:
+    def list_messages(
+        self, session_id: str, limit: int | None = None, before_id: int | None = None
+    ) -> list[dict]:
+        sql = "SELECT * FROM messages WHERE session_id = ?"
+        params: list = [session_id]
+        if before_id is not None:
+            sql += " AND id < ?"
+            params.append(before_id)
         with self._lock:
             if limit is None:
-                rows = self._db.execute(
-                    "SELECT * FROM messages WHERE session_id = ? ORDER BY id ASC", (session_id,)
-                ).fetchall()
+                rows = self._db.execute(sql + " ORDER BY id ASC", params).fetchall()
             else:
-                rows = self._db.execute(
-                    "SELECT * FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
-                    (session_id, limit),
-                ).fetchall()
+                rows = self._db.execute(sql + " ORDER BY id DESC LIMIT ?", [*params, limit]).fetchall()
                 rows = list(reversed(rows))
         return [_row_message(r) for r in rows]
 

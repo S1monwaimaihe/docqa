@@ -1,5 +1,6 @@
 """Playwright 前端 E2E：覆盖首屏/引用高亮/多轮改写/回放/复制/重命名/删除/上传/停止生成。"""
 
+import json
 from pathlib import Path
 
 from playwright.sync_api import expect
@@ -30,6 +31,10 @@ def test_chat_citation_highlight_turn_rewrite_replay_and_copy(page):
     expect(page.locator(".msg.assistant .answer-text")).to_contain_text("Navi清A外-41")
     expect(page.locator(".msg.assistant .chip")).to_contain_text("anubis-demo.pdf")
     expect(page.locator(".msg.assistant .chip")).to_contain_text("综合")
+    # Markdown 列表/表格渲染
+    expect(page.locator(".msg.assistant .answer-text ul li")).to_have_count(2)
+    expect(page.locator(".msg.assistant .answer-text table th").first).to_contain_text("项目")
+    expect(page.locator(".msg.assistant .answer-text table td").last).to_contain_text("演示")
     expect(page.locator(".msg.user .rewrite-note")).to_be_hidden()
     assert page.locator("#session-select").input_value() != ""
 
@@ -39,8 +44,13 @@ def test_chat_citation_highlight_turn_rewrite_replay_and_copy(page):
     expect(page.locator("#modal-title")).to_contain_text("anubis-demo.pdf")
     expect(page.locator(".excerpt-box")).to_contain_text("Navi清A外-41")
     expect(page.locator(".page-text mark")).to_contain_text("CT-001 手枪局 | Navi清A外-41")
+    assert page.evaluate("document.querySelector('#modal').contains(document.activeElement)")
+    for _ in range(4):
+        page.keyboard.press("Tab")
+        assert page.evaluate("document.querySelector('#modal').contains(document.activeElement)")
     page.keyboard.press("Escape")
     expect(page.locator("#modal")).to_be_hidden()
+    assert "chip" in (page.evaluate("document.activeElement.className") or "")
 
     # 引用页内嵌图片：缩略图使用 WebP，多图支持上一张/下一张、缩放与下载
     expect(page.locator(".answer-images img")).to_have_count(2)
@@ -96,13 +106,20 @@ def test_rename_and_delete_session(page):
     _ask(page, "CT-001 的战术名称是什么？")
     expect(page.locator("#rename-chat-btn")).to_be_enabled()
 
-    page.once("dialog", lambda dialog: dialog.accept("改名后的会话"))
     page.click("#rename-chat-btn")
+    expect(page.locator("#modal")).to_be_visible()
+    assert page.evaluate("document.activeElement.classList.contains('dialog-input')")
+    page.fill(".dialog-input", "改名后的会话")
+    page.keyboard.press("Enter")
+    expect(page.locator("#modal")).to_be_hidden()
     expect(page.locator("#chat-status")).to_contain_text("已重命名：改名后的会话")
     expect(page.locator("#session-select option:checked")).to_have_text("改名后的会话")
 
-    page.once("dialog", lambda dialog: dialog.accept())
     page.click("#del-chat-btn")
+    expect(page.locator("#modal")).to_be_visible()
+    expect(page.locator(".dialog-message")).to_contain_text("删除当前会话及全部消息")
+    page.locator("#modal .confirm-primary").click()
+    expect(page.locator("#modal")).to_be_hidden()
     expect(page.locator(".empty-hint")).to_be_visible()
     expect(page.locator("#session-select option")).to_have_count(1)
     expect(page.locator("#rename-chat-btn")).to_be_disabled()
@@ -121,8 +138,10 @@ def test_upload_progress_and_delete_document(page, tmp_path: Path):
     expect(page.locator(".doc-chip")).to_have_count(2)
 
     uploaded_chip = page.locator(".doc-chip", has_text="mini-e2e.pdf")
-    page.once("dialog", lambda dialog: dialog.accept())
     uploaded_chip.locator("button").click()
+    expect(page.locator("#modal")).to_be_visible()
+    page.locator("#modal .confirm-primary").click()
+    expect(page.locator("#modal")).to_be_hidden()
     expect(page.locator("#doc-status")).to_contain_text("已删除 mini-e2e.pdf")
     expect(page.locator(".doc-chip")).to_have_count(1)
     expect(page.locator("#doc-select option")).to_have_count(2)
@@ -141,7 +160,68 @@ def test_stop_generation(page):
     expect(page.locator("#ask-btn")).to_be_enabled()
     expect(page.locator(".answer-text.streaming")).to_have_count(0)
     expect(page.locator("#status")).to_have_text("已停止生成")
+    expect(page.locator(".retry-btn")).to_contain_text("重新生成")
+
+    # 重新生成：复用上一条用户消息，不重复追加用户气泡
+    page.locator(".retry-btn").click()
+    expect(page.locator("#stop-btn")).to_be_visible()
+    page.wait_for_function("() => document.querySelector('.answer-text.streaming') !== null")
+    expect(page.locator(".msg.user")).to_have_count(1)
+    page.click("#stop-btn")
+    expect(page.locator("#stop-btn")).to_be_hidden()
+    expect(page.locator(".stopped")).to_contain_text("已停止生成")
+    expect(page.locator(".msg.assistant")).to_have_count(1)
+    expect(page.locator(".msg.user")).to_have_count(1)
 
     # 停止后仍可继续提问
     _ask(page, "CT-001 的战术名称是什么？")
     expect(page.locator(".msg.assistant .answer-text").last).to_contain_text("Navi清A外-41")
+
+
+def test_multipage_entry_chip_and_images(page):
+    page.goto("/")
+    _ask(page, "多页测试")
+    chip = page.locator(".msg.assistant .chip").first
+    expect(chip).to_contain_text("第1-2页")
+    expect(page.locator(".answer-images .image-card")).to_have_count(2)
+    expect(page.locator(".answer-images .image-caption").first).to_contain_text("第1页")
+
+
+def test_session_search_export_and_mobile(page):
+    page.goto("/")
+    _ask(page, "CT-001 的战术名称是什么？")
+    page.click("#rename-chat-btn")
+    page.fill(".dialog-input", "导出测试会话")
+    page.locator("#modal .confirm-primary").click()
+    expect(page.locator("#chat-status")).to_contain_text("已重命名：导出测试会话")
+    expect(page.locator("#export-json-btn")).to_be_enabled()
+
+    with page.expect_download() as dl_info:
+        page.click("#export-json-btn")
+    download = dl_info.value
+    assert download.suggested_filename.endswith(".json")
+    data = json.loads(Path(download.path()).read_text(encoding="utf-8"))
+    assert data["session"]["title"] == "导出测试会话"
+    assert len(data["messages"]) == 2
+
+    with page.expect_download() as md_info:
+        page.click("#export-md-btn")
+    md_download = md_info.value
+    assert md_download.suggested_filename.endswith(".md")
+    md_text = Path(md_download.path()).read_text(encoding="utf-8")
+    assert "# 导出测试会话" in md_text and "## 用户" in md_text and "## 助手" in md_text
+
+    page.click("#new-chat-btn")
+    page.fill("#session-search", "导出")
+    expect(page.locator("#session-select option")).to_have_count(2)
+    page.fill("#session-search", "不存在")
+    expect(page.locator("#session-select option")).to_have_count(1)
+
+    # 移动端视口：关键控件可见且无横向溢出
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.fill("#session-search", "")
+    expect(page.locator("#question")).to_be_visible()
+    expect(page.locator("#ask-btn")).to_be_visible()
+    expect(page.locator("#export-md-btn")).to_be_visible()
+    overflow = page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
+    assert overflow <= 2

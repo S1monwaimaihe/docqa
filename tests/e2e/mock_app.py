@@ -48,6 +48,9 @@ class FakeRetriever:
         return [
             {
                 "page": c["page"],
+                "pages": [1, 2],
+                "entry_code": "CT-001",
+                "entry_title": "CT-001 demo",
                 "text": text,
                 "score": 0.016393,
                 "vector_score": 1.0,
@@ -75,7 +78,15 @@ def fake_chat_stream(prompt: str):
             time.sleep(0.35)
             yield part
         return
-    for part in ["示例回答：", "**Navi清A外-41**", "。[anubis-demo.pdf 第1页]"]:
+    if "多页测试" in prompt:
+        time.sleep(0.05)
+        yield "多页条目回答 [anubis-demo.pdf 第1-2页]"
+        return
+    for part in [
+        "示例回答：",
+        "**Navi清A外-41**",
+        "。\n\n- 要点一\n- 要点二\n\n| 项目 | 值 |\n| --- | --- |\n| 来源 | 演示 |\n\n[anubis-demo.pdf 第1页]",
+    ]:
         time.sleep(0.05)
         yield part
 

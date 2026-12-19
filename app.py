@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import anyio
-from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -370,7 +370,11 @@ def create_session() -> SessionOut:
 
 
 @app.get("/sessions/{session_id}/messages", response_model=SessionMessages)
-def get_session_messages(session_id: str) -> SessionMessages:
+def get_session_messages(
+    session_id: str,
+    limit: int | None = Query(None, ge=1, le=1000),
+    before_id: int | None = Query(None, ge=1),
+) -> SessionMessages:
     conv = _require_conversations()
     session = conv.get_session(session_id)
     if session is None:
@@ -385,7 +389,7 @@ def get_session_messages(session_id: str) -> SessionMessages:
             sources=[Source(**s) for s in m["sources"]],
             created_at=m["created_at"],
         )
-        for m in conv.list_messages(session_id)
+        for m in conv.list_messages(session_id, limit=limit, before_id=before_id)
     ]
     return SessionMessages(session=SessionOut(**session), messages=messages)
 

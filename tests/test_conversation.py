@@ -113,3 +113,19 @@ def test_conversation_migrates_legacy_schema(tmp_path):
         assert cs2.get_session("s1")["title"] == "迁移后的标题"
     finally:
         cs2.close()
+
+
+def test_list_messages_limit_and_before_id():
+    cs = ConversationStore(":memory:")
+    sid = cs.create_session()["id"]
+    for i in range(3):
+        cs.add_turn(sid, f"Q{i}", f"A{i}", sources=[])
+    all_msgs = cs.list_messages(sid)
+    assert [m["content"] for m in all_msgs] == ["Q0", "A0", "Q1", "A1", "Q2", "A2"]
+    last_two = cs.list_messages(sid, limit=2)
+    assert [m["content"] for m in last_two] == ["Q2", "A2"]
+    older = cs.list_messages(sid, limit=2, before_id=last_two[0]["id"])
+    assert [m["content"] for m in older] == ["Q1", "A1"]
+    oldest = cs.list_messages(sid, before_id=older[0]["id"])
+    assert [m["content"] for m in oldest] == ["Q0", "A0"]
+    cs.close()

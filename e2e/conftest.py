@@ -89,6 +89,7 @@ def page(browser, e2e_server):
     context = browser.new_context(
         base_url=e2e_server,
         permissions=["clipboard-read", "clipboard-write"],
+        accept_downloads=True,
         viewport={"width": 1280, "height": 900},
     )
     page = context.new_page()

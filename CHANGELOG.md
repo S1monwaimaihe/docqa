@@ -645,3 +645,19 @@ curl http://localhost:8000/health
 - 多轮：**8/8**，errors 0，`images_checked=7`、`image_issues=0`；6.12s，prompt 790 / completion 282（合计 6322 / 2257）
 - 本地实测 OCR：纯图片 PDF 识别出 "CT-O01 TACTICAL LIBRARY"（存在 0/O 误识别，属 OCR 正常误差；文本成功入库）
 - 测试：`ruff`、`mypy`（14 files）通过；单测/集成 **105 passed**（未设 `QDRANT_TEST_URL` 时 104 passed / 1 skipped），覆盖率 **88.57%**；E2E 4 passed
+
+---
+
+## 22. 前端体验细节（2026-12-18）
+
+| 项 | 实现 |
+|---|---|
+| 重新生成 / 重试 | `runAsk(question, appendUser)` 重构；停止（Abort）或失败后显示“重新生成 / 重试本次提问”按钮；`retryLastQuestion()` 复用上一条用户 `.bubble-text`，移除失败/停止的助手消息后以 `appendUser=false` 重新请求，不重复追加用户气泡、不重复写库 |
+| 自定义对话框 | 新增 `openDialog({title,message,inputMode,confirmText,danger})`，重命名（输入框，Enter 提交，空标题校验）、删除会话/删除文档（危险确认）全部替换浏览器 `prompt()/confirm()` |
+| 弹层可访问性 | 打开引用/图片/对话框时记录 `modalReturnFocus` 并将焦点移入弹层；Tab 在弹层可聚焦元素间循环（焦点陷阱），Esc 关闭后焦点回到触发 chip/按钮/缩略图；保留 `role="dialog" aria-modal` |
+| 流式异常恢复 | 请求失败展示错误 + “重试本次提问”；停止展示“已停止生成” + “重新生成”；重试错误不恢复失败气泡 |
+| 会话管理 | 会话栏新增标题搜索 `#session-search`；导出 Markdown（含标题、问题、检索理解为、回答、引用来源）与 JSON 下载；`ConversationStore.list_messages` / `GET /sessions/{id}/messages` 支持 `limit` 与 `before_id`，前端加载最近 100 条并在满页时显示“加载更早消息”，加载时保持滚动位置 |
+| Markdown 渲染 | 重写为安全块级渲染：标题（h3–h5）、无序/有序列表、GFM 表格（横向滚动容器）、段落、粗体、行内代码、围栏代码、http/https 链接；所有文本先 HTML 转义防 XSS |
+| E2E | mock 回答加入列表+表格；“多页测试”命中 `pages=[1,2]` 验证 chip 显示 `第1-2页` 且图片按引用页加载；原重命名/删除/删除文档测试改为操作自定义模态框并校验焦点；新增会话搜索/导出下载/390px 移动端无溢出场景；E2E 4 → **6 passed** |
+
+**验证**：`ruff`、`mypy`（14 files）通过；单测/集成 **106 passed**，覆盖率 **88.60%**；Playwright E2E **6 passed**；缓存/评估/OCR 等此前验证保持有效。
