@@ -7,6 +7,20 @@
 name: docqa-prod
 
 services:
+  volume-init:
+    image: docqa:0.3.2
+    user: root
+    entrypoint: ["sh", "-c"]
+    command:
+      - "mkdir -p /data/sqlite /data/uploads /data/images /data/backups /models && chown 1000:1000 /models && chown -R 1000:1000 /data/sqlite /data/uploads /data/images /data/backups"
+    volumes:
+      - docqa-sqlite:/data/sqlite
+      - docqa-uploads:/data/uploads
+      - docqa-images:/data/images
+      - docqa-backups:/data/backups
+      - docqa-models:/models
+    restart: "no"
+
   qdrant:
     image: qdrant/qdrant:v1.20.4
     restart: unless-stopped
@@ -22,9 +36,12 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: docqa:0.3.1
+    image: docqa:0.3.2
     depends_on:
-      - qdrant
+      volume-init:
+        condition: service_completed_successfully
+      qdrant:
+        condition: service_started
     env_file:
       - ../.env
     environment:

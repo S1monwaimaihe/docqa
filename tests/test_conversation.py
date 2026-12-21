@@ -98,7 +98,7 @@ def test_conversation_migrates_legacy_schema(tmp_path):
 
     cs = ConversationStore(str(dbpath))
     try:
-        assert cs.schema_version() == 2
+        assert cs.schema_version() == 3
         assert cs.get_session("s1")["title"] == "旧会话"
         assert [m["content"] for m in cs.list_messages("s1")] == ["旧问题"]
         renamed = cs.rename_session("s1", "迁移后的标题")
@@ -109,7 +109,7 @@ def test_conversation_migrates_legacy_schema(tmp_path):
 
     cs2 = ConversationStore(str(dbpath))
     try:
-        assert cs2.schema_version() == 2
+        assert cs2.schema_version() == 3
         assert cs2.get_session("s1")["title"] == "迁移后的标题"
     finally:
         cs2.close()

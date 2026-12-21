@@ -54,7 +54,7 @@ def test_password_hash_and_user_store_lifecycle(tmp_path):
     reopened = UserStore(str(db))
     try:
         assert reopened.authenticate("alice", "password123") is not None
-        assert reopened.schema_version() == 3
+        assert reopened.schema_version() == 4
     finally:
         reopened.close()
 
@@ -387,7 +387,7 @@ def test_user_store_migrates_v1_schema(tmp_path):
     conn.close()
     store = UserStore(str(db_path))
     try:
-        assert store.schema_version() == 3
+        assert store.schema_version() == 4
         user = store.authenticate("legacy", "password123")
         assert user is not None and user["token_version"] == 0
         token = store.issue_token(user)

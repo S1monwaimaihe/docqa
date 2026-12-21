@@ -2,9 +2,7 @@
 # 替换为你的真实域名，并确保 AUTH_COOKIE_SECURE=1（生产 compose 已默认开启）。
 docqa.example.com {
     encode zstd gzip
-    reverse_proxy 127.0.0.1:8000 {
-        header_up X-Forwarded-Proto {scheme}
-    }
+    reverse_proxy 127.0.0.1:8000
     header {
         Strict-Transport-Security "max-age=31536000; includeSubDomains"
         X-Content-Type-Options "nosniff"

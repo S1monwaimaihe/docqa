@@ -1,5 +1,6 @@
 import json
 import re
+import secrets
 import sqlite3
 import threading
 import uuid
@@ -119,6 +120,22 @@ class ConversationStore:
                 "INSERT OR REPLACE INTO schema_meta(component, version) VALUES ('conversation_store', 2)"
             )
             self._db.commit()
+        if version < 3:
+            self._db.execute(
+                """CREATE TABLE IF NOT EXISTS session_shares (
+                    token TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    owner_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )"""
+            )
+            self._db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_session_shares_session ON session_shares(session_id)"
+            )
+            self._db.execute(
+                "INSERT OR REPLACE INTO schema_meta(component, version) VALUES ('conversation_store', 3)"
+            )
+            self._db.commit()
 
     def schema_version(self) -> int:
         with self._lock:
@@ -195,6 +212,7 @@ class ConversationStore:
                 return False
             self._db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             self._db.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+            self._db.execute("DELETE FROM session_shares WHERE session_id = ?", (session_id,))
             self._db.commit()
         return True
 
@@ -271,6 +289,39 @@ class ConversationStore:
     def recent_history(self, session_id: str, max_messages: int = 6) -> list[dict]:
         messages = self.list_messages(session_id, limit=max_messages)
         return [{"role": m["role"], "content": m["content"]} for m in messages]
+
+    def create_share(self, session_id: str, owner_id: str) -> str | None:
+        with self._lock:
+            session = self._owned_session(session_id, owner_id)
+            if session is None:
+                return None
+            token = secrets.token_urlsafe(18)
+            self._db.execute(
+                "INSERT INTO session_shares(token, session_id, owner_id, created_at) VALUES (?,?,?,?)",
+                (token, session_id, owner_id, _now()),
+            )
+            self._db.commit()
+        return token
+
+    def revoke_share(self, token: str, owner_id: str) -> bool:
+        with self._lock:
+            cur = self._db.execute(
+                "DELETE FROM session_shares WHERE token = ? AND owner_id = ?", (token, owner_id)
+            )
+            self._db.commit()
+        return cur.rowcount > 0
+
+    def get_shared(self, token: str) -> tuple[dict, list[dict]] | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT s.* FROM session_shares sh JOIN sessions s ON s.id = sh.session_id WHERE sh.token = ?",
+                (token,),
+            ).fetchone()
+            if row is None:
+                return None
+            session = _row_session(row)
+            messages = self.list_messages(session["id"])
+        return session, messages
 
     def ping(self) -> bool:
         with self._lock:

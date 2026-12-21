@@ -27,6 +27,29 @@
   .doc-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
   .doc-chip button { padding: 0 7px; height: 20px; line-height: 20px; font-size: 13px; border: 0; border-radius: 999px; background: transparent; color: #6b7280; cursor: pointer; }
   .doc-chip button:hover { background: #d1d5db; color: #b91c1c; }
+  .doc-chip button.manage:hover { background: #dbeafe; color: #1d4ed8; }
+  .doc-chip .doc-tag { font-size: 11px; color: #2563eb; }
+  .doc-chip .shared-badge { font-size: 11px; color: #166534; background: #dcfce7; border-radius: 999px; padding: 0 6px; }
+  .upload-jobs { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+  .upload-jobs:empty { display: none; }
+  .job-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #374151; background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 8px; padding: 6px 9px; }
+  .job-row .job-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .job-progress { width: 90px; height: 6px; background: #e5e7eb; border-radius: 999px; overflow: hidden; }
+  .job-progress > i { display: block; height: 100%; background: #2563eb; border-radius: 999px; transition: width .2s; }
+  .job-failed { color: #b91c1c; }
+  .job-succeeded { color: #166534; }
+  .chip-preview { position: fixed; z-index: 80; max-width: 380px; background: #111827; color: #f9fafb; padding: 8px 10px; border-radius: 8px; font-size: 12px; line-height: 1.55; box-shadow: 0 10px 28px rgba(0,0,0,.25); pointer-events: none; white-space: pre-wrap; word-break: break-word; }
+  .chip-preview.hidden { display: none; }
+  .audit-row { display: grid; grid-template-columns: 150px 140px 1fr; gap: 8px; padding: 6px 0; border-bottom: 1px solid #e5e7eb; font-size: 12px; }
+  .audit-row .audit-meta { color: #6b7280; }
+  .section-box { border: 1px solid #e5e7eb; border-radius: 10px; padding: 10px 12px; margin-top: 12px; }
+  .section-box h4 { margin: 0 0 6px; font-size: 14px; }
+  .inline-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
+  .token-box { background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 8px; padding: 6px 8px; font-size: 12px; word-break: break-all; white-space: pre-wrap; margin-top: 6px; }
+  .panel.dragging { outline: 2px dashed #2563eb; outline-offset: 4px; }
+  .answer-feedback { display: inline-flex; gap: 4px; margin-left: 8px; }
+  .answer-feedback button { border: 1px solid #e5e7eb; background: #fff; border-radius: 6px; font-size: 12px; padding: 1px 6px; cursor: pointer; }
+  .answer-feedback button.active { background: #dbeafe; border-color: #93c5fd; }
 
   .messages { display: flex; flex-direction: column; gap: 12px; min-height: 220px; max-height: 62vh; overflow-y: auto; padding: 4px 2px 8px; }
   .empty-hint { color: #6b7280; font-size: 14px; text-align: center; padding: 48px 12px; }
@@ -133,7 +156,7 @@
   .load-earlier { align-self: center; margin: 4px auto 8px; font-size: 12px; padding: 5px 10px; }
   .topbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
   .user-bar { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #6b7280; flex-wrap: wrap; justify-content: flex-end; }
-  #admin-users-btn[hidden] { display: none; }
+  #admin-users-btn[hidden], #audit-btn[hidden] { display: none; }
   .validation-warning { color: #b45309; background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; padding: 6px 9px; font-size: 12px; margin-top: 6px; }
   .auth-screen { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
   .auth-screen.hidden { display: none; }
@@ -177,6 +200,7 @@
       <span id="user-label"></span>
       <button id="password-btn" class="ghost-btn" type="button">修改密码</button>
       <button id="admin-users-btn" class="ghost-btn" type="button" hidden>用户管理</button>
+      <button id="audit-btn" class="ghost-btn" type="button" hidden>审计日志</button>
       <button id="logout-btn" class="ghost-btn" type="button">退出登录</button>
     </div>
   </div>
@@ -190,9 +214,12 @@
         上传 PDF
         <input id="file-input" type="file" accept="application/pdf,.pdf" hidden>
       </label>
+      <button id="batch-upload-btn" class="ghost-btn" type="button">批量上传</button>
+      <input id="batch-file-input" type="file" accept="application/pdf,.pdf" multiple hidden>
       <span id="doc-status" class="doc-status">加载文档列表…</span>
     </div>
     <div id="doc-chips" class="doc-chips"></div>
+    <div id="upload-jobs" class="upload-jobs"></div>
     <div class="chat-bar">
       <select id="session-select" aria-label="选择会话">
         <option value="">新对话 / 选择历史会话</option>
@@ -203,6 +230,8 @@
       <input id="session-search" class="session-search" type="search" placeholder="搜索会话…" aria-label="搜索会话标题">
       <button id="export-md-btn" class="ghost-btn" type="button" disabled>导出 MD</button>
       <button id="export-json-btn" class="ghost-btn" type="button" disabled>导出 JSON</button>
+      <button id="export-pdf-btn" class="ghost-btn" type="button" disabled>导出 PDF</button>
+      <button id="share-chat-btn" class="ghost-btn" type="button" disabled>分享</button>
       <span id="chat-status" class="doc-status"></span>
     </div>
   </section>
@@ -217,6 +246,7 @@
   <p id="status" class="status"></p>
 </main>
 
+<div id="chip-preview" class="chip-preview hidden" aria-hidden="true"></div>
 <div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
   <div class="modal-card">
     <div class="modal-head">
@@ -238,6 +268,13 @@ const docStatus = document.getElementById("doc-status");
 const docChips = document.getElementById("doc-chips");
 const fileInput = document.getElementById("file-input");
 const uploadLabel = document.getElementById("upload-label");
+const batchUploadBtn = document.getElementById("batch-upload-btn");
+const batchFileInput = document.getElementById("batch-file-input");
+const uploadJobsEl = document.getElementById("upload-jobs");
+const exportPdfBtn = document.getElementById("export-pdf-btn");
+const shareChatBtn = document.getElementById("share-chat-btn");
+const auditBtn = document.getElementById("audit-btn");
+const chipPreview = document.getElementById("chip-preview");
 const sessionSelect = document.getElementById("session-select");
 const newChatBtn = document.getElementById("new-chat-btn");
 const renameChatBtn = document.getElementById("rename-chat-btn");
@@ -447,8 +484,29 @@ function makeSourceChip(s) {
   chip.textContent = prefix + sourcePageText(s) + " · 综合 " + finalScore.toFixed(4);
   chip.title = "综合排序分 " + finalScore.toFixed(4) + vecText
     + (s.excerpt ? " · 点击查看原文 · 摘录：" + s.excerpt : " · 点击查看原文");
-  chip.addEventListener("click", () => openCitation(s));
+  chip.addEventListener("click", () => { hideChipPreview(); openCitation(s); });
+  chip.addEventListener("mouseenter", () => showChipPreview(s, chip));
+  chip.addEventListener("mouseleave", hideChipPreview);
+  chip.addEventListener("focus", () => showChipPreview(s, chip));
+  chip.addEventListener("blur", hideChipPreview);
   return chip;
+}
+
+function showChipPreview(s, anchor) {
+  if (!chipPreview) return;
+  const pages = sourcePageText(s);
+  const excerpt = (s.excerpt || "").slice(0, 260);
+  chipPreview.textContent = (s.filename || "文档") + " · " + pages + "\n" + (excerpt || "点击查看原文");
+  chipPreview.classList.remove("hidden");
+  const rect = anchor.getBoundingClientRect();
+  const maxLeft = Math.max(8, window.innerWidth - 396);
+  chipPreview.style.left = Math.min(Math.max(8, rect.left), maxLeft) + "px";
+  const top = rect.bottom + 6;
+  chipPreview.style.top = (top + 120 > window.innerHeight ? Math.max(8, rect.top - 110) : top) + "px";
+}
+
+function hideChipPreview() {
+  if (chipPreview) chipPreview.classList.add("hidden");
 }
 
 function appendSources(container, sources) {
@@ -456,7 +514,7 @@ function appendSources(container, sources) {
   for (const s of sources || []) container.appendChild(makeSourceChip(s));
 }
 
-function appendAssistantMessage(content, sources, streamingMode) {
+function appendAssistantMessage(content, sources, streamingMode, question = "") {
   const bubble = appendBubble("assistant");
   const textEl = el("div", "bubble-text answer-text");
   if (content) renderMarkdown(textEl, content);
@@ -473,6 +531,7 @@ function appendAssistantMessage(content, sources, streamingMode) {
     sourcesEl,
     imagesEl,
     raw: content || "",
+    question: question || "",
     sources: sources || [],
     imagesToken: 0,
   };
@@ -482,6 +541,21 @@ function appendAssistantMessage(content, sources, streamingMode) {
   copyBtn.setAttribute("aria-label", "复制回答");
   copyBtn.addEventListener("click", () => copyText(state.raw, copyBtn));
   actions.appendChild(copyBtn);
+  if (state.question) {
+    const fb = el("span", "answer-feedback");
+    const up = el("button", null, "👍");
+    up.type = "button";
+    up.title = "回答有帮助";
+    up.setAttribute("aria-label", "回答有帮助");
+    const down = el("button", null, "👎");
+    down.type = "button";
+    down.title = "回答有问题";
+    down.setAttribute("aria-label", "回答有问题");
+    up.addEventListener("click", () => sendAnswerFeedback(state, 1, fb));
+    down.addEventListener("click", () => sendAnswerFeedback(state, -1, fb));
+    fb.append(up, down);
+    actions.appendChild(fb);
+  }
   bubble.appendChild(actions);
   scrollBottom();
   if (!streamingMode && state.sources.length) renderAnswerImages(state, state.sources);
@@ -841,7 +915,7 @@ async function loadDocuments() {
     for (const d of documents) {
       const opt = document.createElement("option");
       opt.value = d.id;
-      opt.textContent = d.filename + "（" + d.chunks + " 块）";
+      opt.textContent = d.filename + (d.folder ? " [" + d.folder + "]" : "") + "（" + d.chunks + " 块）" + (d.shared ? " · 只读共享" : "");
       docSelect.appendChild(opt);
     }
     docSelect.value = documents.some((d) => d.id === previous) ? previous : "";
@@ -860,13 +934,24 @@ function renderDocChips() {
   for (const d of documents) {
     const chip = el("span", "doc-chip");
     const name = el("span", null, d.filename);
-    name.title = d.filename + " · ID " + d.id;
-    const del = el("button", null, "×");
-    del.type = "button";
-    del.title = "删除文档";
-    del.addEventListener("click", () => deleteDocument(d));
+    name.title = d.filename + " · ID " + d.id + (d.owner_username ? " · 所有者 " + d.owner_username : "");
     chip.appendChild(name);
-    chip.appendChild(del);
+    if (d.shared) chip.appendChild(el("span", "shared-badge", "只读共享"));
+    if (d.folder) chip.appendChild(el("span", "doc-tag", "[" + d.folder + "]"));
+    for (const tag of d.tags || []) chip.appendChild(el("span", "doc-tag", "#" + tag));
+    if (!d.shared) {
+      const manage = el("button", "manage", "⚙");
+      manage.type = "button";
+      manage.title = "管理文档";
+      manage.setAttribute("aria-label", "管理文档 " + d.filename);
+      manage.addEventListener("click", () => openDocManageModal(d));
+      chip.appendChild(manage);
+      const del = el("button", null, "×");
+      del.type = "button";
+      del.title = "删除文档";
+      del.addEventListener("click", () => deleteDocument(d));
+      chip.appendChild(del);
+    }
     docChips.appendChild(chip);
   }
 }
@@ -951,6 +1036,8 @@ function updateChatButtons() {
   const has = Boolean(currentSessionId);
   exportMdBtn.disabled = !has;
   exportJsonBtn.disabled = !has;
+  exportPdfBtn.disabled = !has;
+  shareChatBtn.disabled = !has;
 }
 
 function newChat() {
@@ -1040,6 +1127,26 @@ async function exportSession(format) {
 
 exportMdBtn.addEventListener("click", () => exportSession("md"));
 exportJsonBtn.addEventListener("click", () => exportSession("json"));
+exportPdfBtn.addEventListener("click", () => {
+  if (!currentSessionId) return;
+  window.open("/sessions/" + encodeURIComponent(currentSessionId) + "/export/html?print=1", "_blank", "noopener");
+});
+shareChatBtn.addEventListener("click", async () => {
+  if (!currentSessionId) return;
+  shareChatBtn.disabled = true;
+  try {
+    const resp = await fetch("/sessions/" + encodeURIComponent(currentSessionId) + "/share", { method: "POST" });
+    if (!resp.ok) throw new Error(await readError(resp));
+    const data = await resp.json();
+    const link = location.origin + data.url;
+    try { await navigator.clipboard.writeText(link); } catch (_) {}
+    chatStatus.textContent = "已创建只读分享链接并复制：" + link;
+  } catch (err) {
+    chatStatus.textContent = "分享失败：" + err.message;
+  } finally {
+    shareChatBtn.disabled = !currentSessionId;
+  }
+});
 
 async function loadSessions() {
   try {
@@ -1249,7 +1356,7 @@ async function runAsk(question, appendUser = true) {
       sessionSelect.value = currentSessionId;
     }
     if (appendUser) userNote = appendUserMessage(question, null);
-    assistant = appendAssistantMessage("", [], true);
+    assistant = appendAssistantMessage("", [], true, question);
     statusEl.textContent = "检索中…";
 
     const payload = { question, session_id: currentSessionId };
@@ -1404,6 +1511,7 @@ function showApp(user) {
   appMain.hidden = false;
   userLabel.textContent = user.username + (user.role === "admin" ? "（管理员）" : "");
   adminUsersBtn.hidden = user.role !== "admin";
+  auditBtn.hidden = user.role !== "admin";
   if (!appBooted) {
     appBooted = true;
     Promise.all([loadDocuments(), loadSessions()]).then(() => {
@@ -1468,6 +1576,7 @@ function openPasswordModal() {
   submit.type = "submit";
   form.append(oldInput, newInput, err, submit);
   modalBody.appendChild(form);
+  modalBody.appendChild(buildAccountSecuritySections());
   modal.classList.remove("hidden");
   try { oldInput.focus(); } catch (_) {}
   form.addEventListener("submit", async (e) => {
@@ -1646,6 +1755,470 @@ window.fetch = async (...args) => {
   }
   return resp;
 };
+
+async function sendAnswerFeedback(state, rating, container) {
+  if (!state.question) return;
+  try {
+    const resp = await fetch("/feedback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        rating: rating,
+        question: state.question,
+        answer: state.raw,
+        session_id: currentSessionId || "",
+        doc_id: docSelect.value || "",
+        comment: "",
+      }),
+    });
+    if (!resp.ok) throw new Error(await readError(resp));
+    const buttons = container.querySelectorAll("button");
+    buttons.forEach((b) => b.classList.remove("active"));
+    if (buttons[rating === 1 ? 0 : 1]) buttons[rating === 1 ? 0 : 1].classList.add("active");
+    if (!container.querySelector(".fb-done")) container.appendChild(el("span", "doc-tag fb-done", "已反馈"));
+  } catch (err) {
+    chatStatus.textContent = "反馈失败：" + err.message;
+  }
+}
+
+function renderUploadJobs(jobs) {
+  if (!uploadJobsEl) return;
+  uploadJobsEl.innerHTML = "";
+  for (const j of jobs) {
+    const row = el("div", "job-row");
+    row.appendChild(el("span", "job-name", j.filename));
+    const label = { queued: "排队中", processing: "解析中", succeeded: "完成", failed: "失败" }[j.status] || j.status;
+    const prog = el("span", "job-progress");
+    const bar = document.createElement("i");
+    bar.style.width = Math.max(0, Math.min(100, Number(j.progress || 0))) + "%";
+    prog.appendChild(bar);
+    row.appendChild(prog);
+    row.appendChild(el("span", "job-" + j.status, label + (j.status === "failed" && j.error ? "：" + j.error : "")));
+    uploadJobsEl.appendChild(row);
+  }
+}
+
+async function refreshUploadJobs() {
+  const resp = await fetch("/upload-jobs?limit=50");
+  if (!resp.ok) throw new Error(await readError(resp));
+  const data = await resp.json();
+  renderUploadJobs(data.jobs || []);
+  return data.jobs || [];
+}
+
+async function pollUploadJobs() {
+  if (jobsPollTimer) clearInterval(jobsPollTimer);
+  const tick = async () => {
+    try {
+      const jobs = await refreshUploadJobs();
+      const active = jobs.some((j) => j.status === "queued" || j.status === "processing");
+      if (!active) {
+        if (jobsPollTimer) { clearInterval(jobsPollTimer); jobsPollTimer = null; }
+        const recent = jobs.slice(0, 20);
+        const ok = recent.filter((j) => j.status === "succeeded").length;
+        const bad = recent.filter((j) => j.status === "failed").length;
+        if (recent.length) docStatus.textContent = "批量上传结束：" + ok + " 个成功" + (bad ? "，" + bad + " 个失败" : "");
+        await loadDocuments();
+      }
+    } catch (err) {
+      docStatus.textContent = "查询上传任务失败：" + err.message;
+    }
+  };
+  await tick();
+  const jobs = await refreshUploadJobs().catch(() => []);
+  if (jobs.some((j) => j.status === "queued" || j.status === "processing")) {
+    jobsPollTimer = setInterval(tick, 1000);
+  }
+}
+
+async function uploadBatchFiles(fileList) {
+  const files = [...fileList].filter((f) => f.name.toLowerCase().endsWith(".pdf"));
+  if (!files.length) {
+    docStatus.textContent = "请选择至少一个 PDF 文件";
+    return;
+  }
+  const fd = new FormData();
+  files.forEach((f) => fd.append("files", f));
+  docStatus.textContent = "已提交 " + files.length + " 个上传任务…";
+  try {
+    const resp = await fetch("/documents/uploads", { method: "POST", body: fd });
+    if (!resp.ok) throw new Error(await readError(resp));
+    const data = await resp.json();
+    renderUploadJobs(data.jobs || []);
+    await pollUploadJobs();
+  } catch (err) {
+    docStatus.textContent = "批量上传失败：" + err.message;
+  }
+}
+
+if (batchUploadBtn && batchFileInput) {
+  batchUploadBtn.addEventListener("click", () => batchFileInput.click());
+  batchFileInput.addEventListener("change", async () => {
+    const files = [...(batchFileInput.files || [])];
+    batchFileInput.value = "";
+    if (files.length) await uploadBatchFiles(files);
+  });
+}
+const uploadPanel = document.querySelector(".panel");
+if (uploadPanel) {
+  ["dragenter", "dragover"].forEach((ev) => uploadPanel.addEventListener(ev, (e) => {
+    e.preventDefault();
+    uploadPanel.classList.add("dragging");
+  }));
+  ["dragleave", "drop"].forEach((ev) => uploadPanel.addEventListener(ev, (e) => {
+    e.preventDefault();
+    uploadPanel.classList.remove("dragging");
+  }));
+  uploadPanel.addEventListener("drop", (e) => {
+    const files = e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files : [];
+    if (files.length) uploadBatchFiles(files);
+  });
+}
+
+function openDocManageModal(doc) {
+  imageGallery = null;
+  modalTitle.textContent = "管理文档 · " + doc.filename;
+  modalBody.innerHTML = "";
+  modalReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  modal.classList.remove("hidden");
+
+  const note = el("div", "dialog-message");
+  const metaForm = el("form", "admin-form");
+  metaForm.style.flexDirection = "column";
+  metaForm.style.alignItems = "stretch";
+  const nameInput = document.createElement("input");
+  nameInput.className = "dialog-input";
+  nameInput.placeholder = "文件名";
+  nameInput.value = doc.filename;
+  const folderInput = document.createElement("input");
+  folderInput.className = "dialog-input";
+  folderInput.placeholder = "文件夹（可选）";
+  folderInput.value = doc.folder || "";
+  const tagsInput = document.createElement("input");
+  tagsInput.className = "dialog-input";
+  tagsInput.placeholder = "标签（逗号分隔，可选）";
+  tagsInput.value = (doc.tags || []).join(", ");
+  const saveBtn = el("button", "ghost-btn confirm-primary", "保存文档信息");
+  saveBtn.type = "submit";
+  metaForm.append(nameInput, folderInput, tagsInput, saveBtn);
+  modalBody.appendChild(metaForm);
+  modalBody.appendChild(note);
+  metaForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    note.textContent = "保存中…";
+    try {
+      const resp = await fetch("/documents/" + encodeURIComponent(doc.id), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          filename: nameInput.value.trim(),
+          folder: folderInput.value.trim(),
+          tags: tagsInput.value.split(/[,，]/).map((x) => x.trim()).filter(Boolean),
+        }),
+      });
+      if (!resp.ok) throw new Error(await readError(resp));
+      note.textContent = "已保存";
+      await loadDocuments();
+      docStatus.textContent = "已更新文档：" + nameInput.value.trim();
+    } catch (err) {
+      note.textContent = "保存失败：" + err.message;
+    }
+  });
+
+  const replaceBox = el("div", "section-box");
+  replaceBox.appendChild(el("h4", null, "替换版本"));
+  const repRow = el("div", "inline-actions");
+  const repInput = document.createElement("input");
+  repInput.type = "file";
+  repInput.accept = "application/pdf,.pdf";
+  const repBtn = el("button", "ghost-btn", "上传新版本替换");
+  repBtn.type = "button";
+  repRow.append(repInput, repBtn);
+  replaceBox.appendChild(repRow);
+  const repNote = el("div", "dialog-message");
+  replaceBox.appendChild(repNote);
+  repBtn.addEventListener("click", async () => {
+    const f = repInput.files && repInput.files[0];
+    if (!f) { repNote.textContent = "请选择 PDF 文件"; return; }
+    repNote.textContent = "正在上传并重建索引…";
+    repBtn.disabled = true;
+    try {
+      const fd = new FormData();
+      fd.append("file", f);
+      const resp = await fetch("/documents/" + encodeURIComponent(doc.id) + "/replace", { method: "POST", body: fd });
+      if (!resp.ok) throw new Error(await readError(resp));
+      const updated = await resp.json();
+      repNote.textContent = "已替换为新版本";
+      await loadDocuments();
+      modalTitle.textContent = "管理文档 · " + updated.filename;
+    } catch (err) {
+      repNote.textContent = "替换失败：" + err.message;
+    } finally {
+      repBtn.disabled = false;
+    }
+  });
+  modalBody.appendChild(replaceBox);
+
+  const shareBox = el("div", "section-box");
+  shareBox.appendChild(el("h4", null, "只读共享"));
+  const shareRow = el("div", "inline-actions");
+  const userInput = document.createElement("input");
+  userInput.placeholder = "目标用户名";
+  const shareBtn = el("button", "ghost-btn", "共享");
+  shareBtn.type = "button";
+  shareRow.append(userInput, shareBtn);
+  shareBox.appendChild(shareRow);
+  const shareNote = el("div", "dialog-message");
+  shareBox.appendChild(shareNote);
+  const shareList = el("div");
+  shareBox.appendChild(shareList);
+  modalBody.appendChild(shareBox);
+
+  async function loadShares() {
+    shareList.textContent = "加载中…";
+    try {
+      const resp = await fetch("/documents/" + encodeURIComponent(doc.id) + "/shares");
+      if (!resp.ok) throw new Error(await readError(resp));
+      const shares = (await resp.json()).shares || [];
+      shareList.innerHTML = "";
+      if (!shares.length) { shareList.textContent = "暂未共享给其他用户"; return; }
+      for (const sh of shares) {
+        const row = el("div", "admin-row");
+        row.appendChild(el("span", null, "用户：" + sh.username));
+        const un = el("button", "ghost-btn", "取消共享");
+        un.type = "button";
+        un.addEventListener("click", async () => {
+          try {
+            const r = await fetch("/documents/" + encodeURIComponent(doc.id) + "/share/" + encodeURIComponent(sh.username), { method: "DELETE" });
+            if (!r.ok && r.status !== 204) throw new Error(await readError(r));
+            await loadShares();
+          } catch (err) { shareNote.textContent = "取消共享失败：" + err.message; }
+        });
+        row.appendChild(un);
+        shareList.appendChild(row);
+      }
+    } catch (err) {
+      shareList.textContent = "加载共享列表失败：" + err.message;
+    }
+  }
+  shareBtn.addEventListener("click", async () => {
+    const username = userInput.value.trim();
+    if (!username) { shareNote.textContent = "请输入目标用户名"; return; }
+    shareNote.textContent = "";
+    try {
+      const resp = await fetch("/documents/" + encodeURIComponent(doc.id) + "/share", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: username }),
+      });
+      if (!resp.ok) throw new Error(await readError(resp));
+      userInput.value = "";
+      shareNote.textContent = "已共享给 " + username + "（只读）";
+      await loadShares();
+    } catch (err) {
+      shareNote.textContent = "共享失败：" + err.message;
+    }
+  });
+  loadShares();
+}
+
+function buildAccountSecuritySections() {
+  const wrap = el("div");
+  if (!currentUser) return wrap;
+
+  const emailBox = el("div", "section-box");
+  emailBox.appendChild(el("h4", null, "账号邮箱（用于找回密码）"));
+  const emailRow = el("div", "inline-actions");
+  const emailInput = document.createElement("input");
+  emailInput.placeholder = "name@example.com";
+  emailInput.value = currentUser.email || "";
+  emailInput.style.flex = "1";
+  const emailBtn = el("button", "ghost-btn", "保存邮箱");
+  emailBtn.type = "button";
+  emailRow.append(emailInput, emailBtn);
+  emailBox.appendChild(emailRow);
+  const emailNote = el("div", "dialog-message");
+  emailBox.appendChild(emailNote);
+  emailBtn.addEventListener("click", async () => {
+    emailBtn.disabled = true;
+    try {
+      const resp = await fetch("/auth/profile", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: emailInput.value.trim() }),
+      });
+      if (!resp.ok) throw new Error(await readError(resp));
+      currentUser = await resp.json();
+      emailNote.textContent = "邮箱已保存";
+    } catch (err) { emailNote.textContent = "保存失败：" + err.message; }
+    finally { emailBtn.disabled = false; }
+  });
+  wrap.appendChild(emailBox);
+
+  const totpBox = el("div", "section-box");
+  totpBox.appendChild(el("h4", null, "两步验证（2FA）"));
+  const totpArea = el("div");
+  totpBox.appendChild(totpArea);
+  const totpNote = el("div", "dialog-message");
+  totpBox.appendChild(totpNote);
+  const renderTotp = () => {
+    totpArea.innerHTML = "";
+    if (currentUser.totp_enabled) {
+      const row = el("div", "inline-actions");
+      const pwd = document.createElement("input");
+      pwd.type = "password";
+      pwd.placeholder = "当前密码";
+      const offBtn = el("button", "ghost-btn danger", "关闭两步验证");
+      offBtn.type = "button";
+      offBtn.addEventListener("click", async () => {
+        try {
+          const resp = await fetch("/auth/totp/disable", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ password: pwd.value }),
+          });
+          if (!resp.ok) throw new Error(await readError(resp));
+          totpNote.textContent = "已关闭两步验证";
+          currentUser.totp_enabled = false;
+          renderTotp();
+        } catch (err) { totpNote.textContent = "关闭失败：" + err.message; }
+      });
+      row.append(pwd, offBtn);
+      totpArea.appendChild(row);
+    } else {
+      const onBtn = el("button", "ghost-btn", "开启两步验证");
+      onBtn.type = "button";
+      onBtn.addEventListener("click", async () => {
+        totpNote.textContent = "";
+        try {
+          const resp = await fetch("/auth/totp/setup", { method: "POST" });
+          if (!resp.ok) throw new Error(await readError(resp));
+          const data = await resp.json();
+          totpArea.innerHTML = "";
+          const secretBox = el("div", "token-box", "密钥：" + data.secret + "\n" + data.uri);
+          const row = el("div", "inline-actions");
+          const code = document.createElement("input");
+          code.placeholder = "6 位验证码";
+          const ok = el("button", "ghost-btn confirm-primary", "验证并开启");
+          ok.type = "button";
+          ok.addEventListener("click", async () => {
+            try {
+              const r = await fetch("/auth/totp/enable", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ code: code.value.trim() }),
+              });
+              if (!r.ok) throw new Error(await readError(r));
+              currentUser.totp_enabled = true;
+              totpNote.textContent = "两步验证已开启，下次登录需输入验证码";
+              renderTotp();
+            } catch (err) { totpNote.textContent = "开启失败：" + err.message; }
+          });
+          row.append(code, ok);
+          totpArea.append(secretBox, row);
+        } catch (err) { totpNote.textContent = "生成密钥失败：" + err.message; }
+      });
+      totpArea.appendChild(onBtn);
+    }
+  };
+  renderTotp();
+  wrap.appendChild(totpBox);
+
+  const tokenBox = el("div", "section-box");
+  tokenBox.appendChild(el("h4", null, "API Token"));
+  const tokRow = el("div", "inline-actions");
+  const tokName = document.createElement("input");
+  tokName.placeholder = "Token 名称";
+  const tokScope = document.createElement("select");
+  for (const [val, label] of [["read", "只读"], ["write", "读写"]]) {
+    const opt = document.createElement("option");
+    opt.value = val; opt.textContent = label;
+    tokScope.appendChild(opt);
+  }
+  const tokBtn = el("button", "ghost-btn", "生成 Token");
+  tokBtn.type = "button";
+  tokRow.append(tokName, tokScope, tokBtn);
+  tokenBox.appendChild(tokRow);
+  const tokSecret = el("div");
+  tokenBox.appendChild(tokSecret);
+  const tokOut = el("div");
+  tokenBox.appendChild(tokOut);
+  async function loadTokens() {
+    try {
+      const resp = await fetch("/auth/tokens");
+      if (!resp.ok) return;
+      const tokens = (await resp.json()).tokens || [];
+      tokOut.innerHTML = "";
+      for (const t of tokens) {
+        if (t.revoked) continue;
+        const row = el("div", "admin-row");
+        row.appendChild(el("span", null, t.name + " · " + t.scopes + " · " + t.created_at));
+        const rev = el("button", "ghost-btn danger", "撤销");
+        rev.type = "button";
+        rev.addEventListener("click", async () => {
+          const r = await fetch("/auth/tokens/" + encodeURIComponent(t.id), { method: "DELETE" });
+          if (r.ok || r.status === 204) await loadTokens();
+        });
+        row.appendChild(rev);
+        tokOut.appendChild(row);
+      }
+    } catch (_) {}
+  }
+  tokBtn.addEventListener("click", async () => {
+    try {
+      const resp = await fetch("/auth/tokens", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: tokName.value.trim() || "API Token", scopes: tokScope.value }),
+      });
+      if (!resp.ok) throw new Error(await readError(resp));
+      const data = await resp.json();
+      const box = el("div", "token-box", "新 Token（仅显示一次，请立即复制）：" + data.token);
+      tokSecret.innerHTML = "";
+      tokSecret.appendChild(box);
+      await loadTokens();
+    } catch (err) { tokOut.textContent = "生成失败：" + err.message; }
+  });
+  loadTokens();
+  wrap.appendChild(tokenBox);
+  return wrap;
+}
+
+async function openAuditModal() {
+  imageGallery = null;
+  modalTitle.textContent = "审计日志";
+  modalBody.innerHTML = "加载中…";
+  modalReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  modal.classList.remove("hidden");
+  try {
+    const resp = await fetch("/admin/audit?limit=100");
+    if (!resp.ok) throw new Error(await readError(resp));
+    const items = (await resp.json()).items || [];
+    modalBody.innerHTML = "";
+    const bar = el("div", "inline-actions");
+    const link = document.createElement("a");
+    link.href = "/admin/audit/export";
+    link.className = "ghost-btn";
+    link.textContent = "导出 CSV";
+    link.setAttribute("download", "docqa-audit.csv");
+    bar.appendChild(link);
+    bar.appendChild(el("span", "sub", "最近 " + items.length + " 条"));
+    modalBody.appendChild(bar);
+    const list = el("div");
+    for (const it of items) {
+      const row = el("div", "audit-row");
+      row.appendChild(el("div", "audit-meta", it.ts + " · " + it.event));
+      row.appendChild(el("div", "audit-meta", (it.actor_username || "-") + " → " + (it.target_username || "-")));
+      row.appendChild(el("div", null, (it.ip || "") + (it.detail ? " · " + it.detail : "")));
+      list.appendChild(row);
+    }
+    modalBody.appendChild(list);
+  } catch (err) {
+    modalBody.innerHTML = "";
+    modalBody.appendChild(el("div", "error", "加载审计日志失败：" + err.message));
+  }
+}
+if (auditBtn) auditBtn.addEventListener("click", openAuditModal);
 
 async function initAuth() {
   try {

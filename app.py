@@ -1,17 +1,21 @@
 import asyncio
+import csv
+import html
+import io
 import json
 import logging
 import shutil
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import anyio
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -25,10 +29,12 @@ from ingest import UPLOAD_DIR, doc_id_from_bytes, ingest_pdf
 from ingest_gate import IngestBusyError, IngestGate
 from llm import LLMError, chat, chat_stream
 from log import setup_logging
+from mailer import send_email
 from metrics import metrics
 from rag import Retriever, build_prompt
 from rewrite import HISTORY_LIMIT, rewrite_question
 from store import DuplicateDocumentError
+from totp import generate_secret, provisioning_uri, verify_totp
 from watcher import UploadWatcher
 
 setup_logging()
@@ -39,6 +45,7 @@ conversations: ConversationStore | None = None
 users: UserStore | None = None
 upload_watcher: UploadWatcher | None = None
 upload_lock = threading.Lock()
+upload_executor: ThreadPoolExecutor | None = None
 upload_gate = IngestGate(
     max_active=1,
     max_waiting=settings.max_pending_uploads,
@@ -61,14 +68,19 @@ def _metrics_db_path() -> str:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global retriever, conversations, users, upload_watcher
+    global retriever, conversations, users, upload_watcher, upload_executor
     login_limiter.reset()
     register_limiter.reset()
     upload_gate.reset()
+    upload_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="upload-job")
     metrics.attach_shared(_metrics_db_path())
     retriever = Retriever()
     conversations = ConversationStore()
     users = UserStore()
+    try:
+        users.fail_stale_upload_jobs(30)
+    except Exception:
+        logger.debug("清理陈旧上传任务失败", exc_info=True)
     store = getattr(retriever, "store", None)
     if store is not None:
         synced = backfill_source_paths(store)
@@ -91,6 +103,11 @@ async def lifespan(app: FastAPI):
                 close_retriever()
             except Exception:
                 logger.exception("关闭检索存储失败")
+        if upload_executor is not None:
+            try:
+                upload_executor.shutdown(wait=True, cancel_futures=False)
+            except Exception:
+                logger.exception("关闭上传任务线程池失败")
         if conversations is not None:
             try:
                 conversations.close()
@@ -171,6 +188,8 @@ class AskRequest(BaseModel):
 class AuthRequest(BaseModel):
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=128)
+    email: str = Field(default="", max_length=200)
+    totp_code: str = Field(default="", max_length=16)
 
 
 class UserOut(BaseModel):
@@ -179,6 +198,8 @@ class UserOut(BaseModel):
     role: str
     created_at: str
     disabled: bool = False
+    email: str = ""
+    totp_enabled: bool = False
 
 
 class AuditLogItem(BaseModel):
@@ -205,12 +226,6 @@ class AuthResponse(BaseModel):
 class PasswordChangeRequest(BaseModel):
     old_password: str = Field(min_length=1, max_length=128)
     new_password: str = Field(min_length=1, max_length=128)
-
-
-class AdminUserCreate(BaseModel):
-    username: str = Field(min_length=1, max_length=64)
-    password: str = Field(min_length=1, max_length=128)
-    role: str = Field(default="user", pattern="^(admin|user)$")
 
 
 class AdminRoleUpdate(BaseModel):
@@ -263,6 +278,128 @@ class DocumentOut(BaseModel):
     pages: int
     chunks: int
     created_at: str
+    tags: list[str] = Field(default_factory=list)
+    folder: str = ""
+    shared: bool = False
+    owner_username: str = ""
+
+
+class DocumentUpdate(BaseModel):
+    filename: str | None = Field(default=None, max_length=200)
+    tags: list[str] | None = None
+    folder: str | None = Field(default=None, max_length=80)
+
+
+class DocumentShareRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+
+
+class DocumentShareOut(BaseModel):
+    username: str
+    user_id: str
+    created_at: str = ""
+
+
+class DocumentSharesOut(BaseModel):
+    shares: list[DocumentShareOut] = Field(default_factory=list)
+
+
+class UploadJobOut(BaseModel):
+    id: str
+    filename: str
+    size: int = 0
+    status: str
+    progress: int = 0
+    doc_id: str | None = None
+    error: str | None = None
+    created_at: str
+    updated_at: str
+
+
+class UploadJobsOut(BaseModel):
+    jobs: list[UploadJobOut] = Field(default_factory=list)
+
+
+class FeedbackRequest(BaseModel):
+    rating: int = Field(ge=-1, le=1)
+    question: str = Field(default="", max_length=2000)
+    answer: str = Field(default="", max_length=8000)
+    comment: str = Field(default="", max_length=1000)
+    session_id: str = Field(default="", max_length=40)
+    doc_id: str = Field(default="", max_length=64)
+
+
+class FeedbackOut(BaseModel):
+    id: int
+    ts: str
+    username: str = ""
+    session_id: str = ""
+    question: str = ""
+    answer: str = ""
+    rating: int
+    comment: str = ""
+    doc_id: str = ""
+
+
+class FeedbackList(BaseModel):
+    items: list[FeedbackOut] = Field(default_factory=list)
+
+
+class SessionShareOut(BaseModel):
+    token: str
+    url: str
+
+
+class TotpCodeRequest(BaseModel):
+    code: str = Field(min_length=4, max_length=12)
+
+
+class TotpDisableRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=128)
+
+
+class TotpSetupOut(BaseModel):
+    secret: str
+    uri: str
+
+
+class ProfileUpdate(BaseModel):
+    email: str = Field(default="", max_length=200)
+
+
+class ForgotPasswordRequest(BaseModel):
+    identifier: str = Field(min_length=1, max_length=200)
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(min_length=4, max_length=200)
+    new_password: str = Field(min_length=1, max_length=128)
+
+
+class ApiTokenCreate(BaseModel):
+    name: str = Field(default="API Token", max_length=60)
+    scopes: str = Field(default="read", pattern="^(read|write|read,write|write,read)$")
+
+
+class ApiTokenOut(BaseModel):
+    id: str
+    name: str
+    scopes: str
+    created_at: str
+    last_used_at: str | None = None
+    revoked: bool = False
+    token: str | None = None
+
+
+class ApiTokenList(BaseModel):
+    tokens: list[ApiTokenOut] = Field(default_factory=list)
+
+
+class AdminUserCreate(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
+    role: str = Field(default="user", pattern="^(admin|user)$")
+    email: str = Field(default="", max_length=200)
 
 
 class DocumentList(BaseModel):
@@ -332,8 +469,40 @@ def _require_retriever() -> Retriever:
 
 def _check_doc_exists(doc_id: str | None, owner_id: str | None = None) -> None:
     if doc_id and retriever is not None and getattr(retriever, "store", None) is not None:
-        if retriever.store.get_document(doc_id, owner_id=owner_id) is None:
+        store = retriever.store
+        if owner_id is None:
+            if store.get_document(doc_id) is None:
+                raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
+        elif store.get_accessible_document(doc_id, owner_id) is None:
             raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
+
+
+def _doc_out(doc: dict) -> DocumentOut:
+    owner_name = "legacy" if doc.get("owner_id") == "legacy" else ""
+    if users is not None and doc.get("owner_id") and doc.get("owner_id") != "legacy":
+        owner = users.get_user(str(doc["owner_id"]))
+        if owner is not None:
+            owner_name = owner["username"]
+    return DocumentOut(
+        id=doc["id"], filename=doc["filename"], pages=int(doc.get("pages", 0)),
+        chunks=int(doc.get("chunks", 0)), created_at=doc["created_at"],
+        tags=list(doc.get("tags") or []), folder=str(doc.get("folder") or ""),
+        shared=bool(doc.get("shared", False)), owner_username=owner_name,
+    )
+
+
+def _validate_pdf_upload(filename: str, data: bytes) -> str:
+    clean = Path(filename or "document.pdf").name
+    if not clean.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="仅支持 PDF 文件")
+    if not data:
+        raise HTTPException(status_code=400, detail="文件内容为空")
+    max_bytes = settings.max_upload_bytes
+    if len(data) > max_bytes:
+        raise HTTPException(status_code=413, detail=f"文件过大（上限 {max_bytes // (1024 * 1024)}MB）")
+    if b"%PDF-" not in data[:1024]:
+        raise HTTPException(status_code=400, detail="不是有效的 PDF 文件")
+    return clean
 
 
 def _require_conversations() -> ConversationStore:
@@ -350,6 +519,12 @@ def _require_users() -> UserStore:
 
 def _client_ip(request: Request) -> str:
     return request.client.host if request.client is not None else "unknown"
+
+
+def _rate_limit_or_429(prefix: str, request: Request, limit: int = 20, window: float = 60.0) -> None:
+    store = _require_users()
+    if not store.rate_limit_allow(f"{prefix}:{_client_ip(request)}", limit, window):
+        raise HTTPException(status_code=429, detail="请求过于频繁，请稍后再试")
 
 
 def _audit(
@@ -401,7 +576,15 @@ def _current_user(request: Request) -> dict:
             detail="需要登录",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    user = _require_users().verify_token(token)
+    store = _require_users()
+    user = store.verify_token(token)
+    api_scopes: set[str] | None = None
+    if user is None and token.startswith("dq_"):
+        verified = store.verify_api_token(token)
+        if verified is not None:
+            user, api_scopes = verified
+            if "write" not in api_scopes and request.method.upper() not in ("GET", "HEAD", "OPTIONS"):
+                raise HTTPException(status_code=403, detail="该 API Token 只有只读权限")
     if user is None:
         raise HTTPException(
             status_code=401,
@@ -409,6 +592,8 @@ def _current_user(request: Request) -> dict:
             headers={"WWW-Authenticate": "Bearer"},
         )
     request.state.user_id = user["id"]
+    if api_scopes is not None:
+        request.state.api_scopes = sorted(api_scopes)
     return user
 
 
@@ -528,13 +713,15 @@ def get_metrics() -> PlainTextResponse:
 
 @app.post("/auth/register", status_code=201, response_model=AuthResponse)
 def auth_register(req: AuthRequest, request: Request, response: Response) -> AuthResponse:
-    if not register_limiter.allow(f"register:{_client_ip(request)}"):
-        raise HTTPException(status_code=429, detail="请求过于频繁，请稍后再试")
+    _rate_limit_or_429("register", request)
     store = _require_users()
     if not settings.allow_registration and store.count_users() > 0:
         raise HTTPException(status_code=403, detail="当前已关闭新用户注册")
+    email = (req.email or "").strip()
+    if email and ("@" not in email or "." not in email.split("@")[-1]):
+        raise HTTPException(status_code=400, detail="邮箱格式不正确")
     try:
-        user, first = store.register(req.username, req.password)
+        user, first = store.register(req.username, req.password, email=email)
     except ValueError as exc:
         message = str(exc)
         raise HTTPException(status_code=409 if "已存在" in message else 400, detail=message) from exc
@@ -554,8 +741,7 @@ def auth_register(req: AuthRequest, request: Request, response: Response) -> Aut
 
 @app.post("/auth/login", response_model=AuthResponse)
 def auth_login(req: AuthRequest, request: Request, response: Response) -> AuthResponse:
-    if not login_limiter.allow(f"login:{_client_ip(request)}"):
-        raise HTTPException(status_code=429, detail="请求过于频繁，请稍后再试")
+    _rate_limit_or_429("login", request)
     store = _require_users()
     remaining = store.login_lock_remaining(req.username)
     if remaining > 0:
@@ -577,6 +763,11 @@ def auth_login(req: AuthRequest, request: Request, response: Response) -> AuthRe
             )
         _audit("login_failed", target_username=req.username.strip(), request=request)
         raise HTTPException(status_code=401, detail="用户名或密码错误")
+    if user.get("totp_enabled"):
+        secret = store.get_totp_secret(user["id"])
+        if not verify_totp(secret, req.totp_code):
+            _audit("login_failed", target_username=req.username.strip(), request=request, detail="totp")
+            raise HTTPException(status_code=401, detail="两步验证码错误或缺失")
     _audit("login_success", actor=user, target=user, request=request)
     return _auth_response(response, user)
 
@@ -598,6 +789,22 @@ def auth_me(user: dict = Depends(_current_user)) -> UserOut:
     return UserOut(**user)
 
 
+@app.patch("/auth/profile", response_model=UserOut)
+def auth_update_profile(
+    req: ProfileUpdate, request: Request, user: dict = Depends(_current_user)
+) -> UserOut:
+    email = req.email.strip()
+    if email and ("@" not in email or "." not in email.split("@")[-1]):
+        raise HTTPException(status_code=400, detail="邮箱格式不正确")
+    store = _require_users()
+    try:
+        updated = store.set_email(user["id"], email)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    _audit("profile_updated", actor=updated, target=updated, request=request)
+    return UserOut(**updated)
+
+
 @app.post("/auth/password", response_model=AuthResponse)
 def auth_change_password(
     req: PasswordChangeRequest,
@@ -614,6 +821,117 @@ def auth_change_password(
     return _auth_response(response, updated)
 
 
+@app.post("/auth/totp/setup", response_model=TotpSetupOut)
+def auth_totp_setup(user: dict = Depends(_current_user)) -> TotpSetupOut:
+    store = _require_users()
+    fresh = store.get_user(user["id"])
+    if fresh is None or fresh.get("totp_enabled"):
+        raise HTTPException(status_code=400, detail="两步验证已开启")
+    secret = generate_secret()
+    store.set_totp(user["id"], secret, False)
+    return TotpSetupOut(secret=secret, uri=provisioning_uri(secret, user["username"]))
+
+
+@app.post("/auth/totp/enable")
+def auth_totp_enable(req: TotpCodeRequest, request: Request, user: dict = Depends(_current_user)) -> dict:
+    store = _require_users()
+    fresh = store.get_user(user["id"])
+    if fresh is None:
+        raise HTTPException(status_code=401, detail="用户不存在")
+    if fresh.get("totp_enabled"):
+        raise HTTPException(status_code=400, detail="两步验证已开启")
+    secret = store.get_totp_secret(user["id"])
+    if not secret:
+        raise HTTPException(status_code=400, detail="请先生成两步验证密钥")
+    if not verify_totp(secret, req.code):
+        raise HTTPException(status_code=400, detail="两步验证码错误")
+    updated = store.set_totp(user["id"], secret, True)
+    _audit("totp_enabled", actor=updated, target=updated, request=request)
+    return {"ok": True, "totp_enabled": True}
+
+
+@app.post("/auth/totp/disable")
+def auth_totp_disable(req: TotpDisableRequest, request: Request, user: dict = Depends(_current_user)) -> dict:
+    store = _require_users()
+    fresh = store.get_user(user["id"])
+    if fresh is None or not fresh.get("totp_enabled"):
+        raise HTTPException(status_code=400, detail="两步验证未开启")
+    if not store.check_password(user["id"], req.password):
+        raise HTTPException(status_code=400, detail="密码错误")
+    updated = store.set_totp(user["id"], "", False)
+    _audit("totp_disabled", actor=updated, target=updated, request=request)
+    return {"ok": True, "totp_enabled": False}
+
+
+@app.post("/auth/forgot-password")
+def auth_forgot_password(req: ForgotPasswordRequest, request: Request) -> dict:
+    _rate_limit_or_429("forgot", request, limit=10, window=60.0)
+    store = _require_users()
+    ident = req.identifier.strip()
+    user = store.get_by_username(ident)
+    if user is None:
+        lowered = ident.lower()
+        user = next(
+            (u for u in store.list_users() if u.get("email") and str(u["email"]).lower() == lowered),
+            None,
+        )
+    generic = {"ok": True, "message": "如果账号存在且已绑定邮箱，重置链接已发送"}
+    if user is None or not user.get("email"):
+        return generic
+    token = store.create_password_reset_token(user["id"])
+    base = (settings.public_base_url or str(request.base_url)).rstrip("/")
+    link = f"{base}/reset-password?token={token}"
+    sent = send_email(
+        str(user["email"]),
+        "docqa 密码重置",
+        f"请在 30 分钟内打开以下链接重置密码：\n{link}\n如非本人操作请忽略本邮件。",
+    )
+    _audit(
+        "password_reset_requested",
+        target=user,
+        request=request,
+        detail="email_sent" if sent else "email_not_configured",
+    )
+    return generic
+
+
+@app.post("/auth/reset-password", response_model=AuthResponse)
+def auth_reset_password(req: ResetPasswordRequest, response: Response) -> AuthResponse:
+    store = _require_users()
+    try:
+        user = store.reset_password_with_token(req.token, req.new_password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _audit("password_reset", actor=user, target=user)
+    return _auth_response(response, user)
+
+
+@app.post("/auth/tokens", status_code=201, response_model=ApiTokenOut)
+def auth_create_api_token(
+    req: ApiTokenCreate, request: Request, user: dict = Depends(_current_user)
+) -> ApiTokenOut:
+    store = _require_users()
+    meta, raw = store.create_api_token(user["id"], req.name, req.scopes)
+    _audit("api_token_created", actor=user, target=user, request=request, detail=f"scopes={meta['scopes']}")
+    return ApiTokenOut(**meta, token=raw)
+
+
+@app.get("/auth/tokens", response_model=ApiTokenList)
+def auth_list_api_tokens(user: dict = Depends(_current_user)) -> ApiTokenList:
+    tokens = _require_users().list_api_tokens(user["id"])
+    return ApiTokenList(tokens=[ApiTokenOut(**t) for t in tokens])
+
+
+@app.delete("/auth/tokens/{token_id}", status_code=204)
+def auth_revoke_api_token(
+    token_id: str, request: Request, user: dict = Depends(_current_user)
+) -> Response:
+    if not _require_users().revoke_api_token(token_id, user["id"]):
+        raise HTTPException(status_code=404, detail="API Token 不存在")
+    _audit("api_token_revoked", actor=user, target=user, request=request, detail=token_id)
+    return Response(status_code=204)
+
+
 @app.get("/admin/users", response_model=AdminUserList)
 def admin_list_users(admin: dict = Depends(_require_admin)) -> AdminUserList:
     del admin
@@ -623,7 +941,7 @@ def admin_list_users(admin: dict = Depends(_require_admin)) -> AdminUserList:
 @app.post("/admin/users", status_code=201, response_model=UserOut)
 def admin_create_user(req: AdminUserCreate, request: Request, admin: dict = Depends(_require_admin)) -> UserOut:
     try:
-        user, _ = _require_users().register(req.username, req.password, role=req.role)
+        user, _ = _require_users().register(req.username, req.password, role=req.role, email=req.email)
     except ValueError as exc:
         message = str(exc)
         raise HTTPException(status_code=409 if "已存在" in message else 400, detail=message) from exc
@@ -725,26 +1043,46 @@ def admin_delete_user(user_id: str, request: Request, admin: dict = Depends(_req
     return Response(status_code=204)
 
 
+@app.get("/admin/audit/export")
+def admin_export_audit(
+    limit: int = 1000,
+    admin: dict = Depends(_require_admin),
+) -> PlainTextResponse:
+    del admin
+    items = _require_users().list_audit(limit)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    cols = ["id", "ts", "event", "actor_id", "actor_username", "target_id", "target_username", "ip", "detail"]
+    writer.writerow(cols)
+    for item in items:
+        writer.writerow([item.get(c, "") for c in cols])
+    return PlainTextResponse(
+        buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="docqa-audit.csv"'},
+    )
+
+
+@app.get("/admin/feedback", response_model=FeedbackList)
+def admin_list_feedback(limit: int = 200, admin: dict = Depends(_require_admin)) -> FeedbackList:
+    del admin
+    items = _require_users().list_feedback(limit)
+    return FeedbackList(items=[FeedbackOut(**item) for item in items])
+
+
 @app.get("/documents", response_model=DocumentList)
 def list_documents(user: dict = Depends(_current_user)) -> DocumentList:
-    docs = retriever.store.list_documents(owner_id=user["id"]) if retriever is not None else []
-    return DocumentList(documents=[DocumentOut(**d) for d in docs])
+    if retriever is None:
+        return DocumentList(documents=[])
+    docs = retriever.store.list_accessible_documents(user["id"])
+    return DocumentList(documents=[_doc_out(d) for d in docs])
 
 
 @app.post("/documents", status_code=201, response_model=DocumentOut)
 def upload_document(request: Request, file: UploadFile = File(...), user: dict = Depends(_current_user)) -> DocumentOut:
     rt = _require_retriever()
-    filename = Path(file.filename or "document.pdf").name
-    if not filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="仅支持 PDF 文件")
     data = file.file.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="文件内容为空")
-    max_bytes = settings.max_upload_bytes
-    if len(data) > max_bytes:
-        raise HTTPException(status_code=413, detail=f"文件过大（上限 {max_bytes // (1024 * 1024)}MB）")
-    if b"%PDF-" not in data[:1024]:
-        raise HTTPException(status_code=400, detail="不是有效的 PDF 文件")
+    filename = _validate_pdf_upload(file.filename or "document.pdf", data)
     owner_id = user["id"]
     base_id = doc_id_from_bytes(data)
     doc_id = (
@@ -776,7 +1114,85 @@ def upload_document(request: Request, file: UploadFile = File(...), user: dict =
     except IngestBusyError as exc:
         raise HTTPException(status_code=429, detail=str(exc), headers={"Retry-After": "5"}) from exc
     _audit("document_upload", actor=user, target_username=filename, request=request, detail=f"doc_id={doc_id}")
-    return DocumentOut(**doc)
+    return _doc_out(doc)
+
+
+def _execute_upload_job(job_id: str, owner_id: str, filename: str, data: bytes, doc_id: str) -> None:
+    store = users
+    rt = retriever
+    try:
+        if store is None or rt is None:
+            raise RuntimeError("服务尚未就绪")
+        store.update_upload_job(job_id, status="processing", progress=10)
+        with upload_gate.slot():
+            with upload_lock:
+                try:
+                    doc = ingest_pdf(
+                        data, filename, doc_id, rt.store, rt.model,
+                        save_file=True, replace=False, owner_id=owner_id,
+                    )
+                except DuplicateDocumentError as exc:
+                    raise ValueError(f"文档已存在: {exc.existing_id}") from exc
+                rt.refresh()
+        store.update_upload_job(job_id, status="succeeded", progress=100, doc_id=doc["id"])
+        actor = store.get_user(owner_id)
+        _audit(
+            "document_upload", actor=actor, target_username=filename,
+            detail=f"doc_id={doc['id']};job={job_id}",
+        )
+    except Exception as exc:
+        logger.warning("异步上传任务失败 job=%s: %s", job_id, exc)
+        if store is not None:
+            store.update_upload_job(job_id, status="failed", progress=100, error=str(exc))
+
+
+@app.post("/documents/uploads", status_code=202, response_model=UploadJobsOut)
+def upload_documents_batch(
+    files: list[UploadFile] = File(...), user: dict = Depends(_current_user)
+) -> UploadJobsOut:
+    rt = _require_retriever()
+    store = _require_users()
+    if not files:
+        raise HTTPException(status_code=400, detail="请选择至少一个 PDF 文件")
+    if len(files) > 20:
+        raise HTTPException(status_code=400, detail="单次最多上传 20 个文件")
+    validated: list[tuple[str, bytes]] = []
+    for f in files:
+        data = f.file.read()
+        validated.append((_validate_pdf_upload(f.filename or "document.pdf", data), data))
+    owner_id = user["id"]
+    jobs: list[dict] = []
+    for filename, data in validated:
+        base_id = doc_id_from_bytes(data)
+        doc_id = (
+            rt.store.available_doc_id(base_id, owner_id)
+            if hasattr(rt.store, "available_doc_id")
+            else base_id
+        )
+        job_id = store.create_upload_job(owner_id, filename, len(data))
+        job = store.get_upload_job(job_id, owner_id)
+        if job is not None:
+            jobs.append(job)
+        if upload_executor is None:
+            store.update_upload_job(job_id, status="failed", progress=100, error="服务尚未就绪")
+        else:
+            upload_executor.submit(_execute_upload_job, job_id, owner_id, filename, data, doc_id)
+    refreshed = [store.get_upload_job(j["id"], owner_id) for j in jobs]
+    return UploadJobsOut(jobs=[UploadJobOut(**j) for j in refreshed if j is not None])
+
+
+@app.get("/upload-jobs", response_model=UploadJobsOut)
+def list_upload_jobs(limit: int = 50, user: dict = Depends(_current_user)) -> UploadJobsOut:
+    jobs = _require_users().list_upload_jobs(user["id"], limit=limit)
+    return UploadJobsOut(jobs=[UploadJobOut(**j) for j in jobs])
+
+
+@app.get("/upload-jobs/{job_id}", response_model=UploadJobOut)
+def get_upload_job(job_id: str, user: dict = Depends(_current_user)) -> UploadJobOut:
+    job = _require_users().get_upload_job(job_id, user["id"])
+    if job is None:
+        raise HTTPException(status_code=404, detail="上传任务不存在")
+    return UploadJobOut(**job)
 
 
 @app.delete("/documents/{doc_id}", status_code=204)
@@ -792,10 +1208,123 @@ def delete_document(doc_id: str, request: Request, user: dict = Depends(_current
     return Response(status_code=204)
 
 
+@app.patch("/documents/{doc_id}", response_model=DocumentOut)
+def update_document(
+    doc_id: str, req: DocumentUpdate, request: Request, user: dict = Depends(_current_user)
+) -> DocumentOut:
+    rt = _require_retriever()
+    try:
+        updated = rt.store.update_document_meta(
+            doc_id, user["id"], filename=req.filename, tags=req.tags, folder=req.folder
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
+    try:
+        rt.refresh()
+    except Exception:
+        logger.debug("刷新索引缓存失败", exc_info=True)
+    _audit("document_update", actor=user, target_username=updated["filename"], request=request, detail=f"doc_id={doc_id}")
+    return _doc_out(updated)
+
+
+@app.post("/documents/{doc_id}/replace", response_model=DocumentOut)
+def replace_document(
+    doc_id: str,
+    request: Request,
+    file: UploadFile = File(...),
+    user: dict = Depends(_current_user),
+) -> DocumentOut:
+    rt = _require_retriever()
+    existing = rt.store.get_document(doc_id, user["id"])
+    if existing is None:
+        raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
+    data = file.file.read()
+    filename = _validate_pdf_upload(file.filename or existing["filename"], data)
+    owner_id = user["id"]
+    try:
+        with upload_gate.slot():
+            with upload_lock:
+                try:
+                    doc = ingest_pdf(
+                        data, filename, doc_id, rt.store, rt.model,
+                        save_file=True, replace=True, owner_id=owner_id,
+                    )
+                except DuplicateDocumentError as exc:
+                    raise HTTPException(status_code=409, detail=f"文档已存在: {exc.existing_id}") from exc
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail=f"PDF 解析失败: {exc}") from exc
+                remove_document_images(doc_id)
+                old_tags = existing.get("tags") or []
+                old_folder = existing.get("folder") or ""
+                if old_tags or old_folder:
+                    rt.store.update_document_meta(doc_id, owner_id, tags=old_tags, folder=old_folder)
+                rt.refresh()
+    except IngestBusyError as exc:
+        raise HTTPException(status_code=429, detail=str(exc), headers={"Retry-After": "5"}) from exc
+    updated = rt.store.get_document(doc_id, owner_id) or doc
+    _audit("document_replace", actor=user, target_username=updated["filename"], request=request, detail=f"doc_id={doc_id}")
+    return _doc_out(updated)
+
+
+@app.get("/documents/{doc_id}/shares", response_model=DocumentSharesOut)
+def list_document_shares(doc_id: str, user: dict = Depends(_current_user)) -> DocumentSharesOut:
+    rt = _require_retriever()
+    store = _require_users()
+    if rt.store.get_document(doc_id, user["id"]) is None:
+        raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
+    out: list[DocumentShareOut] = []
+    for row in rt.store.list_document_shares(doc_id, user["id"]):
+        target = store.get_user(row["shared_with"])
+        if target is not None:
+            out.append(DocumentShareOut(username=target["username"], user_id=target["id"], created_at=row["created_at"]))
+    return DocumentSharesOut(shares=out)
+
+
+@app.post("/documents/{doc_id}/share", response_model=DocumentSharesOut, status_code=201)
+def share_document(
+    doc_id: str, req: DocumentShareRequest, request: Request, user: dict = Depends(_current_user)
+) -> DocumentSharesOut:
+    rt = _require_retriever()
+    store = _require_users()
+    if rt.store.get_document(doc_id, user["id"]) is None:
+        raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
+    target = store.get_by_username(req.username.strip())
+    if target is None:
+        raise HTTPException(status_code=404, detail="目标用户不存在")
+    if target["id"] == user["id"]:
+        raise HTTPException(status_code=400, detail="不能共享给自己")
+    rt.store.share_document(doc_id, user["id"], target["id"])
+    _audit("document_share", actor=user, target=target, request=request, detail=f"doc_id={doc_id}")
+    out = []
+    for row in rt.store.list_document_shares(doc_id, user["id"]):
+        u = store.get_user(row["shared_with"])
+        if u is not None:
+            out.append(DocumentShareOut(username=u["username"], user_id=u["id"], created_at=row["created_at"]))
+    return DocumentSharesOut(shares=out)
+
+
+@app.delete("/documents/{doc_id}/share/{username}", status_code=204)
+def unshare_document(
+    doc_id: str, username: str, request: Request, user: dict = Depends(_current_user)
+) -> Response:
+    rt = _require_retriever()
+    store = _require_users()
+    if rt.store.get_document(doc_id, user["id"]) is None:
+        raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
+    target = store.get_by_username(username.strip())
+    if target is None:
+        raise HTTPException(status_code=404, detail="目标用户不存在")
+    rt.store.unshare_document(doc_id, user["id"], target["id"])
+    _audit("document_unshare", actor=user, target=target, request=request, detail=f"doc_id={doc_id}")
+    return Response(status_code=204)
+
+
 @app.get("/documents/{doc_id}/pages/{page}/images")
 def list_page_images(doc_id: str, page: int, user: dict = Depends(_current_user)) -> dict:
     rt = _require_retriever()
-    doc = rt.store.get_document(doc_id, user["id"])
+    doc = rt.store.get_accessible_document(doc_id, user["id"])
     if doc is None:
         raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
     entries = page_images(doc, page)
@@ -839,12 +1368,44 @@ def get_page_image(
 @app.get("/documents/{doc_id}/pages/{page}", response_model=PageOut)
 def get_document_page(doc_id: str, page: int, user: dict = Depends(_current_user)) -> PageOut:
     rt = _require_retriever()
-    if rt.store.get_document(doc_id, user["id"]) is None:
+    if rt.store.get_accessible_document(doc_id, user["id"]) is None:
         raise HTTPException(status_code=404, detail=f"文档不存在: {doc_id}")
     data = rt.store.get_page(doc_id, page)
     if data is None:
         raise HTTPException(status_code=404, detail=f"页不存在: {doc_id} 第{page}页")
     return PageOut(**data)
+
+
+@app.post("/feedback", status_code=201)
+def submit_feedback(req: FeedbackRequest, request: Request, user: dict = Depends(_current_user)) -> dict:
+    if req.rating not in (-1, 1):
+        raise HTTPException(status_code=400, detail="rating 只能为 1（赞）或 -1（踩）")
+    if not req.question.strip() and not req.answer.strip():
+        raise HTTPException(status_code=400, detail="缺少反馈内容")
+    fid = _require_users().add_feedback(
+        user["id"], user["username"], rating=req.rating, question=req.question,
+        answer=req.answer, comment=req.comment, session_id=req.session_id, doc_id=req.doc_id,
+    )
+    _audit("feedback", actor=user, request=request, detail=f"id={fid};rating={req.rating}")
+    return {"ok": True, "id": fid}
+
+
+@app.get("/admin/feedback/export")
+def admin_export_feedback(
+    limit: int = 1000, admin: dict = Depends(_require_admin)
+) -> PlainTextResponse:
+    del admin
+    items = _require_users().list_feedback(limit)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    cols = ["id", "ts", "username", "session_id", "doc_id", "rating", "comment", "question", "answer"]
+    writer.writerow(cols)
+    for item in items:
+        writer.writerow([item.get(c, "") for c in cols])
+    return PlainTextResponse(
+        buf.getvalue(), media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="docqa-feedback.csv"'},
+    )
 
 
 @app.get("/sessions", response_model=SessionList)
@@ -905,6 +1466,91 @@ def delete_session(session_id: str, user: dict = Depends(_current_user)) -> Resp
     return Response(status_code=204)
 
 
+def _render_session_html(session: dict, messages: list[dict], *, auto_print: bool = False) -> str:
+    title = html.escape(str(session.get("title") or "会话"))
+    parts = [
+        "<!doctype html><html lang=\"zh\"><head><meta charset=\"utf-8\">",
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
+        f"<title>{title}</title>",
+        "<style>body{font-family:system-ui,sans-serif;max-width:860px;margin:24px auto;padding:0 16px;color:#111827;line-height:1.7}"
+        ".msg{margin:14px 0;padding:10px 14px;border-radius:10px;border:1px solid #e5e7eb}"
+        ".user{background:#f8fafc}.assistant{background:#fff}.role{font-size:12px;color:#6b7280;margin-bottom:4px}"
+        ".content{white-space:pre-wrap;word-break:break-word}.src{font-size:12px;color:#2563eb;margin-top:6px}"
+        "@media print{body{margin:0;max-width:none}.msg{break-inside:avoid}}"
+        "</style></head><body>",
+        f"<h1>{title}</h1>",
+    ]
+    for m in messages:
+        role = "用户" if m.get("role") == "user" else "助手"
+        content = html.escape(str(m.get("content") or ""))
+        sources = m.get("sources") or []
+        src_html = ""
+        if sources:
+            labels = []
+            for src in sources:
+                fn = html.escape(str(src.get("filename") or "文档"))
+                pg = src.get("page") or ""
+                labels.append(f"{fn} 第{html.escape(str(pg))}页")
+            src_html = '<div class="src">来源：' + "；".join(labels) + "</div>"
+        parts.append(
+            f'<div class="msg {html.escape(str(m.get("role") or "assistant"))}">'
+            f'<div class="role">{role}</div><div class="content">{content}</div>{src_html}</div>'
+        )
+    if auto_print:
+        parts.append("<script>window.addEventListener('load',()=>window.print());</script>")
+    parts.append("</body></html>")
+    return "".join(parts)
+
+
+@app.post("/sessions/{session_id}/share", response_model=SessionShareOut, status_code=201)
+def share_session(
+    session_id: str, request: Request, user: dict = Depends(_current_user)
+) -> SessionShareOut:
+    conv = _require_conversations()
+    if conv.get_session(session_id, user["id"]) is None:
+        raise HTTPException(status_code=404, detail=f"会话不存在: {session_id}")
+    token = conv.create_share(session_id, user["id"])
+    if token is None:
+        raise HTTPException(status_code=404, detail=f"会话不存在: {session_id}")
+    _audit("session_share", actor=user, request=request, detail=f"session_id={session_id}")
+    return SessionShareOut(token=token, url=f"/share/{token}")
+
+
+@app.delete("/sessions/{session_id}/shares/{token}", status_code=204)
+def revoke_session_share(
+    session_id: str, token: str, request: Request, user: dict = Depends(_current_user)
+) -> Response:
+    conv = _require_conversations()
+    if conv.get_session(session_id, user["id"]) is None:
+        raise HTTPException(status_code=404, detail=f"会话不存在: {session_id}")
+    if not conv.revoke_share(token, user["id"]):
+        raise HTTPException(status_code=404, detail="分享链接不存在")
+    _audit("session_unshare", actor=user, request=request, detail=f"session_id={session_id}")
+    return Response(status_code=204)
+
+
+@app.get("/sessions/{session_id}/export/html", response_class=HTMLResponse)
+def export_session_html(
+    session_id: str, print: int = 0, user: dict = Depends(_current_user)
+) -> HTMLResponse:
+    conv = _require_conversations()
+    session = conv.get_session(session_id, user["id"])
+    if session is None:
+        raise HTTPException(status_code=404, detail=f"会话不存在: {session_id}")
+    messages = conv.list_messages(session_id)
+    return HTMLResponse(_render_session_html(session, messages, auto_print=bool(print)))
+
+
+@app.get("/share/{token}", response_class=HTMLResponse)
+def view_shared_session(token: str) -> HTMLResponse:
+    conv = _require_conversations()
+    shared = conv.get_shared(token)
+    if shared is None:
+        raise HTTPException(status_code=404, detail="分享链接不存在或已失效")
+    session, messages = shared
+    return HTMLResponse(_render_session_html(session, messages))
+
+
 def _prepare_ask(req: AskRequest, user: dict) -> tuple[str, list[dict]]:
     """两套问答接口共用：归属校验 → 会话历史 → 查询改写 → 文档检索。"""
     rt = _require_retriever()
@@ -912,7 +1558,12 @@ def _prepare_ask(req: AskRequest, user: dict) -> tuple[str, list[dict]]:
     _check_doc_exists(req.doc_id, owner_id)
     history = _session_history(req.session_id, owner_id)
     rewritten = rewrite_question(req.question, history) if history else req.question
-    hits = rt.search(rewritten, doc_id=req.doc_id, owner_id=owner_id)
+    search_owner: str | None = owner_id
+    if req.doc_id and getattr(rt, "store", None) is not None:
+        doc = rt.store.get_accessible_document(req.doc_id, owner_id)
+        if doc is not None and doc.get("owner_id") != owner_id:
+            search_owner = None
+    hits = rt.search(rewritten, doc_id=req.doc_id, owner_id=search_owner)
     return rewritten, hits
 
 

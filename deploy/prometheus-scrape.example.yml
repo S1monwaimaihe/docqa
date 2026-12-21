@@ -1,0 +1,5 @@
+scrape_configs:
+  - job_name: docqa
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["127.0.0.1:8000"]

@@ -1,3 +1,36 @@
+# 变更说明：生产切换与产品增强（v0.3.2）
+
+- 变更日期：2026-12-21
+- 变更范围：生产命名卷切换、异步批量上传、文档管理/只读共享、回答反馈闭环、引用体验、账号安全进阶（TOTP/找回密码/API Token/审计 UI）
+- 验证结论：`ruff`、`mypy`（26 个文件）通过；`pytest` **175 passed, 3 skipped**（覆盖率 **85.95%**，含 Qdrant 集成）；Playwright E2E **12 passed**（新增引用悬停预览、👍/👎 反馈、文档管理、会话分享/PDF 导出、账号安全与审计 UI）；生产 compose `volume-init` 建卷修复权限，容器 healthy、`/ready` 200、`/metrics` 正常、容器内备份与恢复演练通过。
+
+---
+
+## 1. 生产切换（命名卷 + HTTPS + 备份任务）
+
+- 停本地开发容器后执行 `scripts/migrate_to_named_volume.py --apply`，将 `registry.sqlite`/`metrics.sqlite`/`.auth_secret`、uploads、images 迁入生产命名卷；启动 `deploy/docker-compose.prod.yml` 后 SQLite 自动迁移，`/ready` 200，索引 2184 chunks（1403 页块 + 781 条目块）。
+- 生产 compose 新增 `volume-init` 一次性服务（root 创建目录并 `chown 1000:1000`），修复新建 `backups`/`models` 卷属 root 导致容器内备份写入失败的问题；`models` 卷从开发卷复制模型缓存后启动转 healthy。
+- Caddyfile 校验通过（移除 Caddy 默认已设置的 `X-Forwarded-Proto` 重复头）；`deploy/prometheus-alerts.yml` 9 条规则 YAML 校验通过；`scripts/scheduled_backup.py` 与 `deploy/cron.example` 提供定时备份，Windows 计划任务 `DocqaProdBackup` 已注册（每天 03:30，`scripts/install_windows_backup_task.ps1`）。
+- 容器内完整备份（SQLite 2 文件、uploads 7 个、Qdrant 快照 25.25MB）并完成恢复演练：恢复到临时目录与 `docqa_chunks_restore_drill` 集合，验证 2184 points / 512 维 / 8 文档 / 7 上传文件后清理临时资源。
+
+## 2. 产品增强
+
+- **战术图 OCR 入库**：`config.Settings` 新增 `OCR_EMBEDDED_IMAGES`、`OCR_MAX_IMAGES_PER_PAGE`；`ingest._ocr_embedded_images` 在开启时对每页正文内嵌图（最多 N 张）OCR 并追加 `【图片OCR】...` 到页文本，与页块一起编码检索；纯图片 PDF 仍走整页 OCR。
+- **异步上传任务中心**：新增 `upload_jobs` 表与 `ThreadPoolExecutor` 后台执行；`POST /documents/uploads` 支持一次最多 20 个 PDF（multipart `files`），返回 202 与任务列表；`GET /upload-jobs`、`GET /upload-jobs/{id}` 查询进度/状态/错误；启动时把超过 30 分钟未完成的任务标记失败；前端新增“批量上传”、拖拽上传、任务进度列表与轮询。
+- **回答反馈闭环**：`feedback` 表；`POST /feedback`（`rating` 仅 1/-1、问题/答案/评论/会话/文档）、`GET /admin/feedback`、`GET /admin/feedback/export` CSV；回答下方新增 👍/👎 按钮（已反馈状态高亮）并写入审计 `feedback`。
+- **文档管理增强**：`document_store` v4 新增 `documents.tags`（JSON）、`documents.folder` 与 `document_shares`；`PATCH /documents/{id}` 重命名/标签/文件夹（同步更新 Qdrant payload 的 filename）；`POST /documents/{id}/replace` 替换版本并保留原标签/文件夹、清理旧图片缓存；`GET/POST /documents/{id}/shares|share`、`DELETE /documents/{id}/share/{username}` 只读跨用户共享（被共享者可见 `shared=true`、可读页/图/提问，不可改删）；列表接口返回 `tags/folder/shared/owner_username`；页面/图片接口改用 `get_accessible_document`（读写权限区分）。
+- **引用与导出体验**：引用 chip 悬停/聚焦展示原文摘录浮层；会话只读分享（`session_shares` 表 + `POST /sessions/{id}/share`、`DELETE /sessions/{id}/shares/{token}`、公开 `GET /share/{token}`，输出前做 HTML 转义）；会话可打印 HTML 导出 `GET /sessions/{id}/export/html?print=1`（前端“导出 PDF”打开系统打印），新增“分享”按钮复制只读链接。
+- **账号安全进阶**：`user_store` v4 新增 `users.email/totp_secret/totp_enabled`、`api_tokens`、`password_reset_tokens`、`rate_limit_events`、`feedback`、`upload_jobs`；密码策略 `validate_password`（8–128 位、字母+数字、弱密码黑名单、不得包含用户名）；`PATCH /auth/profile` 保存邮箱；TOTP 2FA（`totp.py` 纯标准库，`/auth/totp/setup|enable|disable`，登录校验动态码）；邮箱自助找回密码（`mailer.py` SMTP，`/auth/forgot-password` 防枚举统一返回、`/auth/reset-password` 一次性 token 并吊销旧令牌）；API Token（`dq_` 前缀仅存哈希、`read`/`write` 作用域，只读 Token 写请求 403）；管理员审计日志 `GET /admin/audit/export` CSV 与前端“审计日志”弹层；登录/注册限流改为 SQLite 共享计数（跨 worker 生效）。
+- **前端账号设置**新增邮箱、TOTP、API Token 管理区块；文档 chip 新增 ⚙ 管理弹层（重命名/标签/文件夹/替换版本/共享列表）。
+
+## 3. 测试与文档
+
+- 新增 `tests/test_product_features.py`（异步批量上传与隔离、文档元数据/共享/替换、反馈与审计导出、会话分享与打印导出、TOTP/重置密码/API Token、跨 store 共享限流）与 `tests/test_upload_guard.py`；`tests/conftest.py` 统一强制测试环境关闭 Secure Cookie 避免本地生产 `.env` 干扰；`test_store` schema 断言更新到 v4。
+- 修复 `DocumentStore.get_page` 未排除 `kind=entry` 条目块导致同页可能返回 `[第1页] ...` 的问题；修复 API Token 一次性展示被列表刷新清空的前端缺陷。
+- 文档更新：`.env.example` 补充 OCR/SMTP 配置；README 补充新接口与功能说明。
+
+---
+
 # 变更说明：P0 生产加固与 P1 效果/体验优化（v0.3.1）
 
 - 变更日期：2026-12-21

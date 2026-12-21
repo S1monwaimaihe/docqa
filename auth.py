@@ -33,12 +33,24 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def validate_password(password: str) -> str:
+WEAK_PASSWORDS = {
+    "12345678", "123456789", "password", "password1", "qwerty123",
+    "11111111", "abc12345", "letmein1", "iloveyou", "admin123",
+}
+
+
+def validate_password(password: str, username: str = "") -> str:
     pwd = password or ""
     if len(pwd) < PASSWORD_MIN:
         raise ValueError(f"密码至少 {PASSWORD_MIN} 位")
     if len(pwd) > PASSWORD_MAX:
         raise ValueError(f"密码不能超过 {PASSWORD_MAX} 位")
+    if pwd.lower() in WEAK_PASSWORDS:
+        raise ValueError("密码过于常见，请更换更复杂的密码")
+    if not any(ch.isalpha() for ch in pwd) or not any(ch.isdigit() for ch in pwd):
+        raise ValueError("密码需同时包含字母和数字")
+    if username and len(username) >= 3 and username.lower() in pwd.lower():
+        raise ValueError("密码不能包含用户名")
     return pwd
 
 
@@ -118,6 +130,8 @@ def _row_user(row: sqlite3.Row) -> dict:
         "created_at": row["created_at"],
         "token_version": int(row["token_version"]) if "token_version" in row.keys() else 0,
         "disabled": bool(row["disabled"]) if "disabled" in row.keys() else False,
+        "email": str(row["email"] or "") if "email" in row.keys() else "",
+        "totp_enabled": bool(row["totp_enabled"]) if "totp_enabled" in row.keys() else False,
     }
 
 
@@ -241,6 +255,71 @@ class UserStore:
                 )"""
             )
             version = 3
+        if version < 4:
+            cols = {
+                str(r["name"])
+                for r in self._db.execute("PRAGMA table_info(users)").fetchall()
+            }
+            for name, ddl in (
+                ("email", "ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''"),
+                ("totp_secret", "ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''"),
+                ("totp_enabled", "ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if name not in cols:
+                    self._db.execute(ddl)
+            self._db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS upload_jobs (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    size INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    progress INTEGER NOT NULL DEFAULT 0,
+                    doc_id TEXT,
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_upload_jobs_user ON upload_jobs(user_id, created_at);
+                CREATE TABLE IF NOT EXISTS feedback (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    username TEXT NOT NULL DEFAULT '',
+                    session_id TEXT NOT NULL DEFAULT '',
+                    question TEXT NOT NULL DEFAULT '',
+                    answer TEXT NOT NULL DEFAULT '',
+                    rating INTEGER NOT NULL,
+                    comment TEXT NOT NULL DEFAULT '',
+                    doc_id TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_feedback_created ON feedback(id);
+                CREATE TABLE IF NOT EXISTS rate_limit_events (
+                    key TEXT NOT NULL,
+                    ts REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_rate_limit_key_ts ON rate_limit_events(key, ts);
+                CREATE TABLE IF NOT EXISTS api_tokens (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    name TEXT NOT NULL DEFAULT '',
+                    token_hash TEXT NOT NULL UNIQUE,
+                    scopes TEXT NOT NULL DEFAULT 'read',
+                    created_at TEXT NOT NULL,
+                    last_used_at TEXT,
+                    revoked INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS password_reset_tokens (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    expires_at REAL NOT NULL,
+                    used INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+            version = 4
         if version:
             self._db.execute(
                 "INSERT OR REPLACE INTO schema_meta(component, version) VALUES ('user_store', ?)",
@@ -282,13 +361,15 @@ class UserStore:
             ).fetchone()
         return _row_user(row) if row else None
 
-    def register(self, username: str, password: str, *, role: str | None = None) -> tuple[dict, bool]:
+    def register(
+        self, username: str, password: str, *, role: str | None = None, email: str = ""
+    ) -> tuple[dict, bool]:
         name = (username or "").strip()
         if not USERNAME_RE.match(name):
             raise ValueError("用户名需为 3-32 位字母、数字、下划线、点或短横线")
         if role is not None and role not in ("admin", "user"):
             raise ValueError("角色只能是 admin 或 user")
-        pwd = validate_password(password)
+        pwd = validate_password(password, name)
         user_id = "u" + uuid.uuid4().hex[:12]
         first = False
         with self._lock:
@@ -300,8 +381,8 @@ class UserStore:
             assigned_role = role or ("admin" if first else "user")
             try:
                 self._db.execute(
-                    "INSERT INTO users(id, username, password_hash, role, created_at) VALUES (?,?,?,?,?)",
-                    (user_id, name, hash_password(pwd), assigned_role, _now_iso()),
+                    "INSERT INTO users(id, username, email, password_hash, role, created_at) VALUES (?,?,?,?,?,?)",
+                    (user_id, name, (email or "").strip()[:200], hash_password(pwd), assigned_role, _now_iso()),
                 )
                 self._db.commit()
             except sqlite3.IntegrityError as exc:
@@ -311,6 +392,11 @@ class UserStore:
         if user is None:
             raise RuntimeError("创建用户后读取失败")
         return user, first
+
+    def check_password(self, user_id: str, password: str) -> bool:
+        with self._lock:
+            row = self._db.execute("SELECT password_hash FROM users WHERE id = ?", (user_id,)).fetchone()
+        return bool(row) and verify_password(password or "", str(row["password_hash"]))
 
     def login_lock_remaining(self, username: str) -> int:
         name = (username or "").strip()
@@ -410,7 +496,9 @@ class UserStore:
         return cur.rowcount > 0
 
     def change_password(self, user_id: str, old_password: str, new_password: str) -> dict:
-        pwd = validate_password(new_password)
+        with self._lock:
+            row = self._db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        pwd = validate_password(new_password, str(row["username"]) if row else "")
         with self._lock:
             row = self._db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
             if row is None:
@@ -485,6 +573,19 @@ class UserStore:
             self._db.commit()
         return True
 
+    def set_email(self, user_id: str, email: str) -> dict:
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE users SET email = ? WHERE id = ?", ((email or "").strip()[:200], user_id)
+            )
+            self._db.commit()
+        if cur.rowcount == 0:
+            raise ValueError("用户不存在")
+        updated = self.get_user(user_id)
+        if updated is None:
+            raise RuntimeError("更新邮箱后读取用户失败")
+        return updated
+
     def set_disabled(self, user_id: str, disabled: bool) -> dict:
         with self._lock:
             row = self._db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
@@ -551,6 +652,302 @@ class UserStore:
             }
             for r in rows
         ]
+
+    # ---------- 共享限流（跨 worker） ----------
+    def rate_limit_allow(
+        self, key: str, max_events: int, window_seconds: float, now: float | None = None
+    ) -> bool:
+        current = time.time() if now is None else now
+        cutoff = current - max(1.0, float(window_seconds))
+        with self._lock:
+            self._db.execute("DELETE FROM rate_limit_events WHERE key = ? AND ts <= ?", (key, cutoff))
+            count = int(
+                self._db.execute(
+                    "SELECT COUNT(*) AS c FROM rate_limit_events WHERE key = ?", (key,)
+                ).fetchone()["c"]
+            )
+            allowed = count < max(1, int(max_events))
+            if allowed:
+                self._db.execute(
+                    "INSERT INTO rate_limit_events(key, ts) VALUES (?,?)", (key, current)
+                )
+            self._db.commit()
+        return allowed
+
+    # ---------- 异步上传任务 ----------
+    def create_upload_job(self, user_id: str, filename: str, size: int) -> str:
+        job_id = "job" + uuid.uuid4().hex[:12]
+        now = _now_iso()
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO upload_jobs(id, user_id, filename, size, status, progress, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (job_id, user_id, filename, int(size), "queued", 0, now, now),
+            )
+            self._db.commit()
+        return job_id
+
+    def update_upload_job(
+        self,
+        job_id: str,
+        *,
+        status: str | None = None,
+        progress: int | None = None,
+        doc_id: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        fields: list[str] = []
+        vals: list[object] = []
+        if status is not None:
+            fields.append("status = ?")
+            vals.append(status)
+        if progress is not None:
+            fields.append("progress = ?")
+            vals.append(max(0, min(100, int(progress))))
+        if doc_id is not None:
+            fields.append("doc_id = ?")
+            vals.append(doc_id)
+        if error is not None:
+            fields.append("error = ?")
+            vals.append(error[:500])
+        fields.append("updated_at = ?")
+        vals.append(_now_iso())
+        vals.append(job_id)
+        with self._lock:
+            self._db.execute(f"UPDATE upload_jobs SET {', '.join(fields)} WHERE id = ?", vals)
+            self._db.commit()
+
+    def _row_job(self, row: sqlite3.Row) -> dict:
+        return {
+            "id": row["id"],
+            "user_id": row["user_id"],
+            "filename": row["filename"],
+            "size": int(row["size"]),
+            "status": row["status"],
+            "progress": int(row["progress"]),
+            "doc_id": row["doc_id"],
+            "error": row["error"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def get_upload_job(self, job_id: str, user_id: str | None = None) -> dict | None:
+        with self._lock:
+            row = self._db.execute("SELECT * FROM upload_jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None:
+            return None
+        if user_id is not None and row["user_id"] != user_id:
+            return None
+        return self._row_job(row)
+
+    def list_upload_jobs(self, user_id: str, limit: int = 50) -> list[dict]:
+        capped = max(1, min(int(limit), 200))
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM upload_jobs WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+                (user_id, capped),
+            ).fetchall()
+        return [self._row_job(r) for r in rows]
+
+    def fail_stale_upload_jobs(self, max_age_minutes: int = 30) -> int:
+        import datetime as _dt
+
+        cutoff = (
+            _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(minutes=max(1, int(max_age_minutes)))
+        ).isoformat(timespec="seconds")
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE upload_jobs SET status = 'failed', error = '服务重启中断，请重新上传', updated_at = ? "
+                "WHERE status IN ('queued','processing') AND updated_at < ?",
+                (_now_iso(), cutoff),
+            )
+            self._db.commit()
+        return cur.rowcount
+
+    # ---------- 回答反馈 ----------
+    def add_feedback(
+        self,
+        user_id: str,
+        username: str,
+        *,
+        rating: int,
+        question: str = "",
+        answer: str = "",
+        comment: str = "",
+        session_id: str = "",
+        doc_id: str = "",
+    ) -> int:
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT INTO feedback(ts, user_id, username, session_id, question, answer, rating, comment, doc_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    _now_iso(), user_id, username, session_id[:40], question[:2000],
+                    answer[:8000], int(rating), comment[:1000], doc_id[:64],
+                ),
+            )
+            self._db.commit()
+            return int(cur.lastrowid or 0)
+
+    def list_feedback(self, limit: int = 200) -> list[dict]:
+        capped = max(1, min(int(limit), 1000))
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM feedback ORDER BY id DESC LIMIT ?", (capped,)
+            ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "ts": r["ts"],
+                "user_id": r["user_id"],
+                "username": r["username"],
+                "session_id": r["session_id"],
+                "question": r["question"],
+                "answer": r["answer"],
+                "rating": int(r["rating"]),
+                "comment": r["comment"],
+                "doc_id": r["doc_id"],
+            }
+            for r in rows
+        ]
+
+    # ---------- TOTP / 邮箱重置 / API Token ----------
+    def set_totp(self, user_id: str, secret: str, enabled: bool) -> dict:
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE users SET totp_secret = ?, totp_enabled = ? WHERE id = ?",
+                (secret, 1 if enabled else 0, user_id),
+            )
+            self._db.commit()
+        if cur.rowcount == 0:
+            raise ValueError("用户不存在")
+        updated = self.get_user(user_id)
+        if updated is None:
+            raise RuntimeError("更新 TOTP 后读取用户失败")
+        return updated
+
+    def get_totp_secret(self, user_id: str) -> str:
+        with self._lock:
+            row = self._db.execute("SELECT totp_secret FROM users WHERE id = ?", (user_id,)).fetchone()
+        return str(row["totp_secret"] or "") if row else ""
+
+    def create_password_reset_token(self, user_id: str, ttl_seconds: int = 1800) -> str:
+        raw = "rst_" + secrets.token_urlsafe(32)
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO password_reset_tokens(token_hash, user_id, expires_at, used, created_at) "
+                "VALUES (?,?,?,?,?)",
+                (digest, user_id, time.time() + max(60, int(ttl_seconds)), 0, _now_iso()),
+            )
+            self._db.commit()
+        return raw
+
+    def reset_password_with_token(self, raw_token: str, new_password: str) -> dict:
+        pwd = validate_password(new_password)
+        digest = hashlib.sha256((raw_token or "").encode("utf-8")).hexdigest()
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM password_reset_tokens WHERE token_hash = ?", (digest,)
+            ).fetchone()
+            if row is None or int(row["used"]) or float(row["expires_at"]) < time.time():
+                raise ValueError("重置链接无效或已过期")
+            user_row = self._db.execute("SELECT * FROM users WHERE id = ?", (row["user_id"],)).fetchone()
+            if user_row is None or int(user_row["disabled"] or 0):
+                raise ValueError("账号不存在或已禁用")
+            self._db.execute(
+                "UPDATE users SET password_hash = ?, token_version = token_version + 1, "
+                "failed_attempts = 0, locked_until = 0 WHERE id = ?",
+                (hash_password(pwd), row["user_id"]),
+            )
+            self._db.execute(
+                "UPDATE password_reset_tokens SET used = 1 WHERE token_hash = ?", (digest,)
+            )
+            self._db.commit()
+        updated = self.get_user(row["user_id"])
+        if updated is None:
+            raise RuntimeError("重置密码后读取用户失败")
+        return updated
+
+    def create_api_token(self, user_id: str, name: str, scopes: str = "read") -> tuple[dict, str]:
+        normalized = ",".join(
+            sorted({s.strip() for s in scopes.split(",") if s.strip() in ("read", "write")})
+        ) or "read"
+        raw = "dq_" + secrets.token_urlsafe(32)
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        token_id = "tok" + uuid.uuid4().hex[:10]
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO api_tokens(id, user_id, name, token_hash, scopes, created_at, revoked) "
+                "VALUES (?,?,?,?,?,?,0)",
+                (token_id, user_id, (name or "API Token").strip()[:60], digest, normalized, _now_iso()),
+            )
+            self._db.commit()
+        row = self.get_api_token(token_id, user_id)
+        if row is None:
+            raise RuntimeError("创建 API Token 后读取失败")
+        return row, raw
+
+    def get_api_token(self, token_id: str, user_id: str) -> dict | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM api_tokens WHERE id = ? AND user_id = ?", (token_id, user_id)
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "scopes": row["scopes"],
+            "created_at": row["created_at"],
+            "last_used_at": row["last_used_at"],
+            "revoked": bool(row["revoked"]),
+        }
+
+    def list_api_tokens(self, user_id: str) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC", (user_id,)
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "name": r["name"],
+                "scopes": r["scopes"],
+                "created_at": r["created_at"],
+                "last_used_at": r["last_used_at"],
+                "revoked": bool(r["revoked"]),
+            }
+            for r in rows
+        ]
+
+    def revoke_api_token(self, token_id: str, user_id: str) -> bool:
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE api_tokens SET revoked = 1 WHERE id = ? AND user_id = ?", (token_id, user_id)
+            )
+            self._db.commit()
+        return cur.rowcount > 0
+
+    def verify_api_token(self, raw_token: str) -> tuple[dict, set[str]] | None:
+        if not raw_token or not raw_token.startswith("dq_"):
+            return None
+        digest = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM api_tokens WHERE token_hash = ? AND revoked = 0", (digest,)
+            ).fetchone()
+            if row is None:
+                return None
+            user_row = self._db.execute("SELECT * FROM users WHERE id = ?", (row["user_id"],)).fetchone()
+            if user_row is None or int(user_row["disabled"] or 0):
+                return None
+            self._db.execute(
+                "UPDATE api_tokens SET last_used_at = ? WHERE id = ?", (_now_iso(), row["id"])
+            )
+            self._db.commit()
+        scopes = {s.strip() for s in str(row["scopes"]).split(",") if s.strip()}
+        return _row_user(user_row), scopes
 
     def ping(self) -> bool:
         with self._lock:

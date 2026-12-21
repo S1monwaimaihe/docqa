@@ -1,0 +1,2 @@
+# 每天 03:30 执行生产备份（保留最近 7 份）；按实际部署路径调整
+30 3 * * * cd /opt/docqa && uv run python scripts/scheduled_backup.py >> /var/log/docqa-backup.log 2>&1

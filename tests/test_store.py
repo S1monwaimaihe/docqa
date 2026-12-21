@@ -238,7 +238,7 @@ def test_registry_migrates_legacy_db_and_adds_source_path(tmp_path):
         version = store._db.execute(
             "SELECT version FROM schema_meta WHERE component = 'document_store'"
         ).fetchone()[0]
-        assert version == 3
+        assert version == 4
         assert old["owner_id"] == "legacy"
         assert store._db.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         assert store.set_source_path("old", "data/uploads/old.pdf") is True

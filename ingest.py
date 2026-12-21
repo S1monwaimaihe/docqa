@@ -36,14 +36,13 @@ def doc_id_from_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:10]
 
 
-def _ocr_page(page) -> str:
-    """提取页内最大内嵌图并 OCR（用于无文字扫描页）。"""
-    best = None
-    best_area = 0
+def _extract_page_images(page, max_images: int = 1):
+    """提取页内嵌图，按面积从大到小返回最多 max_images 张 PIL 图。"""
+    found = []
     try:
         images = list(page.images)
     except Exception:
-        return ""
+        return []
     for img_file in images:
         try:
             im = img_file.image
@@ -51,14 +50,27 @@ def _ocr_page(page) -> str:
                 continue
             width, height = im.size
             if width < 64 or height < 64:
+                im.close()
                 continue
-            if width * height > best_area:
-                best_area = width * height
-                best = im
+            found.append((width * height, im))
         except Exception:
             continue
-    if best is None:
+    found.sort(key=lambda item: item[0], reverse=True)
+    keep = found[: max(1, int(max_images))]
+    for _, im in found[max(1, int(max_images)) :]:
+        try:
+            im.close()
+        except Exception:
+            pass
+    return [im for _, im in keep]
+
+
+def _ocr_page(page) -> str:
+    """提取页内最大内嵌图并 OCR（用于无文字扫描页）。"""
+    images = _extract_page_images(page, max_images=1)
+    if not images:
         return ""
+    best = images[0]
     try:
         return ocr_pil_image(best).strip()
     finally:
@@ -66,6 +78,32 @@ def _ocr_page(page) -> str:
             best.close()
         except Exception:
             pass
+
+
+def _ocr_embedded_images(page, existing_text: str, deadline: float | None, time_limit: float) -> str:
+    """对正文页内嵌图做 OCR，返回去重后的附加文本（仅当配置开启时调用）。"""
+    if not settings.ocr_embedded_images:
+        return ""
+    images = _extract_page_images(page, max_images=settings.ocr_max_images_per_page)
+    extras: list[str] = []
+    try:
+        for im in images:
+            if deadline is not None and time.monotonic() > deadline:
+                raise TimeoutError(f"PDF 解析超时（超过 {time_limit:g} 秒）")
+            try:
+                recognized = ocr_pil_image(im).strip()
+            except Exception:
+                logger.warning("内嵌图 OCR 失败", exc_info=True)
+                recognized = ""
+            if recognized and recognized not in existing_text and recognized not in extras:
+                extras.append(recognized)
+    finally:
+        for im in images:
+            try:
+                im.close()
+            except Exception:
+                pass
+    return "\n".join(extras)
 
 
 def parse_pdf(
@@ -94,6 +132,9 @@ def parse_pdf(
             if text:
                 logger.info("第%d页无文本，已通过 OCR 识别", page_no)
         if text:
+            extra = _ocr_embedded_images(page, text, deadline, time_limit)
+            if extra:
+                text = text + "\n【图片OCR】" + extra
             chunks.append(
                 {
                     "page": page_no,

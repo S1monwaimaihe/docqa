@@ -1,3 +1,4 @@
+import json
 import logging
 import sqlite3
 import threading
@@ -179,6 +180,25 @@ class DocumentStore:
             )
             self._db.execute(
                 "INSERT OR REPLACE INTO schema_meta(component, version) VALUES ('document_store', 3)"
+            )
+            self._db.commit()
+        if version < 4:
+            cols = {r["name"] for r in self._db.execute("PRAGMA table_info(documents)").fetchall()}
+            if "tags" not in cols:
+                self._db.execute("ALTER TABLE documents ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'")
+            if "folder" not in cols:
+                self._db.execute("ALTER TABLE documents ADD COLUMN folder TEXT NOT NULL DEFAULT ''")
+            self._db.execute(
+                """CREATE TABLE IF NOT EXISTS document_shares (
+                    doc_id TEXT NOT NULL,
+                    owner_id TEXT NOT NULL,
+                    shared_with TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (doc_id, shared_with)
+                )"""
+            )
+            self._db.execute(
+                "INSERT OR REPLACE INTO schema_meta(component, version) VALUES ('document_store', 4)"
             )
             self._db.commit()
 
@@ -405,6 +425,7 @@ class DocumentStore:
                 self.client.delete_collection(self.collection)
             self._db.execute("DELETE FROM index_meta WHERE collection = ?", (self.collection,))
             self._db.execute("DELETE FROM documents")
+            self._db.execute("DELETE FROM document_shares")
             self._db.execute("DELETE FROM upload_watch_state")
             self._db.commit()
         self.ensure_collection(verify_index=True)
@@ -414,6 +435,14 @@ class DocumentStore:
     @staticmethod
     def _doc(row: sqlite3.Row) -> dict:
         keys = row.keys()
+        tags: list[str] = []
+        if "tags" in keys and row["tags"]:
+            try:
+                parsed = json.loads(row["tags"])
+                if isinstance(parsed, list):
+                    tags = [str(x) for x in parsed if str(x).strip()]
+            except Exception:
+                tags = []
         return {
             "id": row["id"],
             "filename": row["filename"],
@@ -422,7 +451,131 @@ class DocumentStore:
             "created_at": row["created_at"],
             "source_path": row["source_path"] if "source_path" in keys else None,
             "owner_id": row["owner_id"] if "owner_id" in keys else "legacy",
+            "tags": tags,
+            "folder": str(row["folder"] or "") if "folder" in keys else "",
+            "shared": False,
         }
+
+    def update_document_meta(
+        self,
+        doc_id: str,
+        owner_id: str,
+        *,
+        filename: str | None = None,
+        tags: list[str] | None = None,
+        folder: str | None = None,
+    ) -> dict | None:
+        """更新文档文件名（同步 Qdrant payload）、标签与文件夹；仅所有者可操作。"""
+        with self._lock:
+            existing = self.get_document(doc_id, owner_id)
+            if existing is None:
+                return None
+            fields: list[str] = []
+            vals: list[object] = []
+            new_filename = existing["filename"]
+            if filename is not None:
+                clean = filename.strip().replace("\\", "/").split("/")[-1]
+                if not clean or len(clean) > 200:
+                    raise ValueError("文件名不能为空且不超过 200 字")
+                new_filename = clean
+                fields.append("filename = ?")
+                vals.append(clean)
+            if tags is not None:
+                clean_tags = [str(t).strip()[:32] for t in tags if str(t).strip()]
+                clean_tags = list(dict.fromkeys(clean_tags))[:12]
+                fields.append("tags = ?")
+                vals.append(json.dumps(clean_tags, ensure_ascii=False))
+            if folder is not None:
+                clean_folder = folder.strip()[:80]
+                fields.append("folder = ?")
+                vals.append(clean_folder)
+            if not fields:
+                return existing
+            vals.append(doc_id)
+            try:
+                self._db.execute(f"UPDATE documents SET {', '.join(fields)} WHERE id = ?", vals)
+                if filename is not None and new_filename != existing["filename"]:
+                    try:
+                        self.client.set_payload(
+                            collection_name=self.collection,
+                            payload={"filename": new_filename},
+                            points=self._doc_filter(doc_id),
+                            wait=True,
+                        )
+                    except Exception:
+                        logger.warning("更新 Qdrant payload 文件名失败 doc_id=%s", doc_id, exc_info=True)
+                        raise
+                self._bump_epoch_locked()
+                self._db.commit()
+            except Exception:
+                self._db.rollback()
+                raise
+        return self.get_document(doc_id, owner_id)
+
+    def share_document(self, doc_id: str, owner_id: str, shared_with: str) -> bool:
+        """所有者把文档只读共享给指定 user_id。"""
+        with self._lock:
+            if self.get_document(doc_id, owner_id) is None or shared_with == owner_id:
+                return False
+            self._db.execute(
+                "INSERT OR IGNORE INTO document_shares(doc_id, owner_id, shared_with, created_at) VALUES (?,?,?,?)",
+                (doc_id, owner_id, shared_with, time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())),
+            )
+            self._db.commit()
+        return True
+
+    def unshare_document(self, doc_id: str, owner_id: str, shared_with: str) -> bool:
+        with self._lock:
+            cur = self._db.execute(
+                "DELETE FROM document_shares WHERE doc_id = ? AND owner_id = ? AND shared_with = ?",
+                (doc_id, owner_id, shared_with),
+            )
+            self._db.commit()
+        return cur.rowcount > 0
+
+    def list_document_shares(self, doc_id: str, owner_id: str) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM document_shares WHERE doc_id = ? AND owner_id = ? ORDER BY created_at",
+                (doc_id, owner_id),
+            ).fetchall()
+        return [
+            {"doc_id": r["doc_id"], "shared_with": r["shared_with"], "created_at": r["created_at"]}
+            for r in rows
+        ]
+
+    def list_accessible_documents(self, user_id: str) -> list[dict]:
+        owned = self.list_documents(owner_id=user_id)
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT d.* FROM documents d JOIN document_shares s ON s.doc_id = d.id "
+                "WHERE s.shared_with = ? ORDER BY d.created_at, d.id",
+                (user_id,),
+            ).fetchall()
+        shared_docs = []
+        for r in rows:
+            doc = self._doc(r)
+            doc["shared"] = True
+            shared_docs.append(doc)
+        return owned + shared_docs
+
+    def get_accessible_document(self, doc_id: str, user_id: str, *, write: bool = False) -> dict | None:
+        doc = self.get_document(doc_id, user_id)
+        if doc is not None:
+            return doc
+        if write:
+            return None
+        with self._lock:
+            row = self._db.execute(
+                "SELECT d.* FROM documents d JOIN document_shares s ON s.doc_id = d.id "
+                "WHERE d.id = ? AND s.shared_with = ?",
+                (doc_id, user_id),
+            ).fetchone()
+        if row is None:
+            return None
+        doc = self._doc(row)
+        doc["shared"] = True
+        return doc
 
     def set_source_path(self, doc_id: str, source_path: str | None) -> bool:
         with self._lock:
@@ -677,6 +830,7 @@ class DocumentStore:
             old_points = self._fetch_document_points(doc_id)
             self._delete_doc_points(doc_id)
             try:
+                self._db.execute("DELETE FROM document_shares WHERE doc_id = ?", (doc_id,))
                 self._db.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
                 self._bump_epoch_locked()
                 self._db.commit()
@@ -760,7 +914,10 @@ class DocumentStore:
             must=[
                 FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
                 FieldCondition(key="page", match=MatchValue(value=page)),
-            ]
+            ],
+            must_not=[
+                FieldCondition(key="kind", match=MatchValue(value="entry")),
+            ],
         )
         points, _ = self.client.scroll(
             collection_name=self.collection,

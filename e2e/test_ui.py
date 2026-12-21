@@ -138,7 +138,7 @@ def test_upload_progress_and_delete_document(page, tmp_path: Path):
     expect(page.locator(".doc-chip")).to_have_count(2)
 
     uploaded_chip = page.locator(".doc-chip", has_text="mini-e2e.pdf")
-    uploaded_chip.locator("button").click()
+    uploaded_chip.locator('button[title="删除文档"]').click()
     expect(page.locator("#modal")).to_be_visible()
     page.locator("#modal .confirm-primary").click()
     expect(page.locator("#modal")).to_be_hidden()
@@ -311,3 +311,100 @@ def test_admin_users_and_change_password_ui(page):
     page.fill("#auth-password", "newpassword123")
     page.click("#auth-submit")
     expect(page.locator("#app-main")).to_be_visible()
+
+
+def test_feedback_chip_preview_and_document_manage(page):
+    page.goto("/")
+    _ask(page, "CT-001 的战术名称是什么？")
+
+    # 引用 chip 悬停预览
+    chip = page.locator(".msg.assistant .chip").first
+    chip.hover()
+    expect(page.locator("#chip-preview")).to_be_visible()
+    expect(page.locator("#chip-preview")).to_contain_text("anubis-demo.pdf")
+    page.mouse.move(5, 5)
+    expect(page.locator("#chip-preview")).to_be_hidden()
+
+    # 回答反馈 👍
+    up = page.get_by_role("button", name="回答有帮助").first
+    up.click()
+    expect(up).to_have_class("active")
+    expect(page.locator(".msg.assistant .answer-feedback")).to_contain_text("已反馈")
+    down = page.get_by_role("button", name="回答有问题").first
+    down.click()
+    expect(down).to_have_class("active")
+    expect(up).not_to_have_class("active")
+
+    # 文档管理：重命名 + 标签 + 文件夹
+    page.locator('.doc-chip button[title="管理文档"]').first.click()
+    expect(page.locator("#modal-title")).to_contain_text("管理文档")
+    inputs = page.locator("#modal .admin-form input")
+    inputs.nth(0).fill("anubis-renamed.pdf")
+    inputs.nth(1).fill("训练")
+    inputs.nth(2).fill("pistol, A区")
+    page.get_by_role("button", name="保存文档信息").click()
+    expect(page.locator("#modal .dialog-message").first).to_contain_text("已保存")
+    expect(page.locator("#doc-status")).to_contain_text("已更新文档：anubis-renamed.pdf")
+    chip_text = page.locator(".doc-chip").first.inner_text()
+    assert "anubis-renamed.pdf" in chip_text and "[训练]" in chip_text and "#pistol" in chip_text
+    expect(page.locator("#doc-select")).to_contain_text("anubis-renamed.pdf")
+    page.keyboard.press("Escape")
+    expect(page.locator("#modal")).to_be_hidden()
+
+
+def test_session_share_and_pdf_export(page):
+    page.goto("/")
+    _ask(page, "CT-001 的战术名称是什么？")
+    expect(page.locator("#share-chat-btn")).to_be_enabled()
+    expect(page.locator("#export-pdf-btn")).to_be_enabled()
+
+    page.click("#share-chat-btn")
+    expect(page.locator("#chat-status")).to_contain_text("只读分享链接")
+    status = page.locator("#chat-status").inner_text()
+    share_url = status.split("链接并复制：", 1)[1].strip()
+    assert "/share/" in share_url
+    public = page.request.get(share_url)
+    assert public.status == 200
+    body = public.text()
+    assert "CT-001 的战术名称是什么？" in body and "Navi清A外-41" in body
+
+    with page.expect_popup() as popup_info:
+        page.click("#export-pdf-btn")
+    popup = popup_info.value
+    popup.wait_for_load_state()
+    assert "/export/html" in popup.url and "print=1" in popup.url
+    assert "window.print()" in popup.content()
+    popup.close()
+
+
+def test_account_security_and_audit_ui(page):
+    page.goto("/")
+    expect(page.locator("#app-main")).to_be_visible()
+    page.click("#password-btn")
+    expect(page.locator("#modal-title")).to_contain_text("账号设置")
+    email_box = page.locator(".section-box", has_text="账号邮箱")
+    email_box.locator("input").fill("e2e-admin@example.com")
+    email_box.get_by_role("button", name="保存邮箱").click()
+    expect(email_box).to_contain_text("邮箱已保存")
+
+    totp_box = page.locator(".section-box", has_text="两步验证")
+    totp_box.get_by_role("button", name="开启两步验证").click()
+    expect(totp_box.locator(".token-box")).to_contain_text("otpauth://totp/")
+
+    token_box = page.locator(".section-box", has_text="API Token")
+    token_box.locator('input[placeholder="Token 名称"]').fill("e2e-reader")
+    token_box.get_by_role("button", name="生成 Token").click()
+    expect(token_box.locator(".token-box").first).to_contain_text("dq_")
+    expect(token_box.locator(".admin-row").first).to_contain_text("e2e-reader")
+    page.keyboard.press("Escape")
+    expect(page.locator("#modal")).to_be_hidden()
+
+    page.click("#audit-btn")
+    expect(page.locator("#modal-title")).to_have_text("审计日志")
+    expect(page.locator(".audit-row").first).to_be_visible()
+    expect(page.locator('#modal a[href="/admin/audit/export"]')).to_contain_text("导出 CSV")
+    expect(page.locator("#modal")).to_contain_text("api_token_created")
+    page.keyboard.press("Escape")
+    expect(page.locator("#modal")).to_be_hidden()
+
+

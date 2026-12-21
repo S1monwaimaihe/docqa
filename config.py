@@ -35,12 +35,25 @@ class Settings(BaseSettings):
     use_query_rewrite: bool = True
     use_reranker: bool = False
 
+    # 邮箱重置密码（SMTP 未配置时只记录日志、不发送邮件）
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_starttls: bool = True
+    public_base_url: str = ""
+
     # 上传/解析防护
     max_upload_bytes: int = 50 * 1024 * 1024
     max_pdf_pages: int = 600
     max_ingest_seconds: float = 300.0
     max_pending_uploads: int = 2
     upload_wait_timeout_seconds: float = 30.0
+
+    # 正文页内嵌图 OCR 入库（与正文文本合并到同页块；默认关闭避免上传解析耗时）
+    ocr_embedded_images: bool = False
+    ocr_max_images_per_page: int = 2
 
     # 回答引用校验失败时自动重答一次（非流式 /ask；流式仅记录告警）
     grounding_retry: bool = True

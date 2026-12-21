@@ -88,3 +88,20 @@ def test_adversarial_eval_items_and_alerts_present():
     assert 'AUTH_COOKIE_SECURE: "1"' in prod
     assert "AUTH_SECRET: \"${AUTH_SECRET:?" in prod
     assert Path("deploy/Caddyfile.example").is_file()
+
+
+def test_parse_pdf_embedded_image_ocr_configurable(monkeypatch):
+    import ingest
+    from tests.helpers import make_pdf_with_image
+
+    pdf = make_pdf_with_image("CT-001 BODY", size=(320, 180))
+    monkeypatch.setattr(ingest.settings, "ocr_embedded_images", False)
+    monkeypatch.setattr(ingest, "ocr_pil_image", lambda im: "TACTICAL IMAGE NOTE")
+    chunks = ingest.parse_pdf(pdf)
+    assert "【图片OCR】" not in chunks[0]["text"]
+
+    monkeypatch.setattr(ingest.settings, "ocr_embedded_images", True)
+    monkeypatch.setattr(ingest.settings, "ocr_max_images_per_page", 1)
+    chunks2 = ingest.parse_pdf(pdf)
+    assert "【图片OCR】TACTICAL IMAGE NOTE" in chunks2[0]["text"]
+    assert "CT-001 BODY" in chunks2[0]["text"]
