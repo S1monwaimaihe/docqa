@@ -1,5 +1,10 @@
-"""E2E 专用服务端：复用真实 FastAPI 应用，仅替换模型/检索/LLM 为确定性桩。"""
+"""E2E 专用服务端：复用真实 FastAPI 应用，仅替换模型/检索/LLM 为确定性桩。
 
+默认使用内存存储，测试间互不影响；设置 E2E_SHARED_STORAGE=1 时改用
+QDRANT_TEST_URL + DOCQA_REGISTRY 共享文件存储（用于多 worker / watcher / 备份恢复联调）。
+"""
+
+import os
 import time
 from pathlib import Path
 
@@ -10,6 +15,7 @@ from store import DocumentStore
 from tests.helpers import FakeEmbedModel, make_pdf_with_image
 
 SEED_TEXT = "CT-001 手枪局 | Navi清A外-41\n原始笔记\n原站战术图 1 / 1"
+SHARED_STORAGE = os.environ.get("E2E_SHARED_STORAGE") == "1"
 
 _UPLOAD_DIR = Path("data/uploads")
 _UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -18,13 +24,22 @@ _UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 class FakeRetriever:
     def __init__(self) -> None:
-        self.store = DocumentStore(url=":memory:", collection="e2e_chunks", registry_path=":memory:")
+        if SHARED_STORAGE:
+            self.store = DocumentStore(
+                url=os.environ.get("QDRANT_TEST_URL", "http://127.0.0.1:6333"),
+                collection=os.environ.get("E2E_COLLECTION", "e2e_mw_chunks"),
+                registry_path=os.environ.get("DOCQA_REGISTRY", "data/registry.sqlite"),
+            )
+        else:
+            self.store = DocumentStore(url=":memory:", collection="e2e_chunks", registry_path=":memory:")
         self.model = FakeEmbedModel()
         self.chunks: list[dict] = []
         self._seed()
         self.refresh()
 
     def _seed(self) -> None:
+        if SHARED_STORAGE and self.store.get_document("anubis") is not None:
+            return
         doc = {
             "id": "anubis",
             "filename": "anubis-demo.pdf",
@@ -99,10 +114,13 @@ def fake_rewrite(question: str, history: list[dict]) -> str:
 
 
 app_mod.Retriever = FakeRetriever
-app_mod.ConversationStore = lambda: ConversationStore(":memory:")
-app_mod.UserStore = lambda: UserStore(":memory:")
-app_mod.settings.upload_watch_interval = 0
-app_mod.settings.metrics_db = ":memory:"
+if not SHARED_STORAGE:
+    app_mod.ConversationStore = lambda: ConversationStore(":memory:")
+    app_mod.UserStore = lambda: UserStore(":memory:")
+    app_mod.settings.upload_watch_interval = 0
+    app_mod.settings.metrics_db = ":memory:"
+elif os.environ.get("E2E_WATCH_INTERVAL"):
+    app_mod.settings.upload_watch_interval = float(os.environ["E2E_WATCH_INTERVAL"])
 app_mod.chat = fake_chat
 app_mod.chat_stream = fake_chat_stream
 app_mod.rewrite_question = fake_rewrite

@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 import app as app_mod
 import images
 import ingest
-from auth import MAX_LOGIN_FAILURES, RateLimiter, UserStore, hash_password, verify_password
+from auth import MAX_LOGIN_FAILURES, UserStore, hash_password, verify_password
 from conversation import ConversationStore
 from ingest import ingest_pdf
 from rag import Retriever
@@ -251,17 +251,6 @@ def test_login_failures_lockout_and_unlock(tmp_path, monkeypatch):
         assert store.login_lock_remaining("alice") == 0
     finally:
         store.close()
-
-
-def test_rate_limiter_window():
-    limiter = RateLimiter(2, 10)
-    assert limiter.allow("a", now=100.0) is True
-    assert limiter.allow("a", now=101.0) is True
-    assert limiter.allow("a", now=102.0) is False
-    assert limiter.allow("b", now=102.0) is True
-    assert limiter.allow("a", now=111.0) is True
-    limiter.reset()
-    assert limiter.allow("a", now=111.0) is True
 
 
 def test_password_change_reset_role_and_delete(tmp_path):

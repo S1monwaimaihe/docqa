@@ -35,6 +35,19 @@ class Settings(BaseSettings):
     use_query_rewrite: bool = True
     use_reranker: bool = False
 
+    # 检索混合与切片/重排调参（默认与评估基线一致）
+    hybrid_dense_weight: float = 0.6
+    hybrid_sparse_weight: float = 0.4
+    dense_top_n: int = 20
+    rerank_top_n: int = 15
+    # 仅在低置信度（top 向量分偏低或 top1/top2 差距过小）时触发 CrossEncoder，降低高置信查询延迟
+    rerank_low_confidence: bool = True
+    rerank_confidence_threshold: float = 0.55
+    rerank_margin_threshold: float = 0.02
+    excerpt_max_chars: int = 180
+    bm25_k1: float = 1.5
+    bm25_b: float = 0.75
+
     # 邮箱重置密码（SMTP 未配置时只记录日志、不发送邮件）
     smtp_host: str = ""
     smtp_port: int = 587

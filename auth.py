@@ -135,32 +135,6 @@ def _row_user(row: sqlite3.Row) -> dict:
     }
 
 
-class RateLimiter:
-    """进程内滑动窗口限流（多 worker 时每进程独立计数，配合账号锁定兜底）。"""
-
-    def __init__(self, max_events: int, window_seconds: float) -> None:
-        self.max_events = max(1, int(max_events))
-        self.window_seconds = max(1.0, float(window_seconds))
-        self._events: dict[str, list[float]] = {}
-        self._lock = threading.Lock()
-
-    def allow(self, key: str, now: float | None = None) -> bool:
-        current = time.time() if now is None else now
-        cutoff = current - self.window_seconds
-        with self._lock:
-            events = [t for t in self._events.get(key, []) if t > cutoff]
-            if len(events) >= self.max_events:
-                self._events[key] = events
-                return False
-            events.append(current)
-            self._events[key] = events
-            return True
-
-    def reset(self) -> None:
-        with self._lock:
-            self._events.clear()
-
-
 class UserStore:
     """用户账户与签名令牌（SQLite，与文档/会话库共用 WAL 注册表数据库）。"""
 

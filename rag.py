@@ -93,9 +93,21 @@ class Retriever:
         cached = isinstance(try_to_load_from_cache(EMBED_MODEL, "config.json"), str)
         self.model = SentenceTransformer(EMBED_MODEL, local_files_only=cached)
         self.top_k = top_k
-        self.dense_top_n = DENSE_TOP_N
-        self.rerank_top_n = RERANK_TOP_N
+        self.dense_top_n = max(1, int(getattr(settings, "dense_top_n", DENSE_TOP_N)))
+        self.rerank_top_n = max(1, int(getattr(settings, "rerank_top_n", RERANK_TOP_N)))
         self.reranker = None
+        dense_w = max(0.0, float(getattr(settings, "hybrid_dense_weight", DENSE_WEIGHT)))
+        sparse_w = max(0.0, float(getattr(settings, "hybrid_sparse_weight", SPARSE_WEIGHT)))
+        if dense_w == 0.0 and sparse_w == 0.0:
+            dense_w, sparse_w = DENSE_WEIGHT, SPARSE_WEIGHT
+        self.dense_weight = dense_w
+        self.sparse_weight = sparse_w
+        self.rerank_low_confidence = bool(getattr(settings, "rerank_low_confidence", True))
+        self.rerank_confidence_threshold = float(getattr(settings, "rerank_confidence_threshold", 0.55))
+        self.rerank_margin_threshold = float(getattr(settings, "rerank_margin_threshold", 0.02))
+        self.excerpt_max = max(40, int(getattr(settings, "excerpt_max_chars", EXCERPT_MAX)))
+        self.bm25_k1 = float(getattr(settings, "bm25_k1", BM25_K1))
+        self.bm25_b = float(getattr(settings, "bm25_b", BM25_B))
         self._epoch: int | None = None
         # 默认关闭重排序：评估中纯重排序使 hit@1 0.969→0.844、MRR 0.984→0.917，且增加约 1.4s/次 CPU 延迟
         # 需要时可设 USE_RERANKER=1 开启（模型 BAAI/bge-reranker-base）
@@ -183,6 +195,8 @@ class Retriever:
         scores = np.zeros(n, dtype=float)
         if self._avgdl == 0:
             return scores
+        k1 = float(getattr(self, "bm25_k1", BM25_K1))
+        b = float(getattr(self, "bm25_b", BM25_B))
         for tok in set(tokenize(question)):
             df = self._df.get(tok, 0)
             if df == 0:
@@ -192,9 +206,20 @@ class Retriever:
                 f = tf.get(tok, 0)
                 if f:
                     dl = self._doc_lens[i]
-                    denom = f + BM25_K1 * (1 - BM25_B + BM25_B * dl / self._avgdl)
-                    scores[i] += idf * f * (BM25_K1 + 1) / denom
+                    denom = f + k1 * (1 - b + b * dl / self._avgdl)
+                    scores[i] += idf * f * (k1 + 1) / denom
         return scores
+
+    def _low_confidence(self, base_dense: dict[str, float], order: list[str]) -> bool:
+        """判断是否需要精排：关闭低置信模式时总是精排；否则 top 分低或 top1/top2 过于接近才精排。"""
+        if not getattr(self, "rerank_low_confidence", True):
+            return True
+        top_scores = sorted((float(base_dense.get(cid, 0.0)) for cid in order[:2]), reverse=True)
+        top = top_scores[0] if top_scores else 0.0
+        gap = (top_scores[0] - top_scores[1]) if len(top_scores) > 1 else top
+        threshold = float(getattr(self, "rerank_confidence_threshold", 0.55))
+        margin = float(getattr(self, "rerank_margin_threshold", 0.02))
+        return top < threshold or gap < margin
 
     def search(self, question: str, doc_id: str | None = None, owner_id: str | None = None) -> list[dict]:
         with self._guard():
@@ -367,11 +392,13 @@ class Retriever:
             }
 
         # 4) RRF 融合：向量排名 + BM25 排名（BM25 只给有词面命中的块贡献分数）
+        dense_weight = float(getattr(self, "dense_weight", DENSE_WEIGHT))
+        sparse_weight = float(getattr(self, "sparse_weight", SPARSE_WEIGHT))
         fused: dict[str, float] = {}
         for cid in set(dense_rank) | set(sparse_rank):
-            score = DENSE_WEIGHT / (RRF_K + dense_rank[cid]) if cid in dense_rank else 0.0
+            score = dense_weight / (RRF_K + dense_rank[cid]) if cid in dense_rank else 0.0
             if cid in sparse_rank:
-                score += SPARSE_WEIGHT / (RRF_K + sparse_rank[cid])
+                score += sparse_weight / (RRF_K + sparse_rank[cid])
             fused[cid] = score
         if any(h in question for h in COVER_HINTS):
             cover_ids = {
@@ -467,7 +494,9 @@ class Retriever:
                         best_overlap = overlap
                         chosen_page = p
             page_text = page_texts.get(str(chosen_page), text) or text
-            ex_start, ex_end = select_excerpt(question, page_text)
+            ex_start, ex_end = select_excerpt(
+                question, page_text, max_len=int(getattr(self, "excerpt_max", EXCERPT_MAX))
+            )
             final_score = fusion_score if rerank_score is None else rerank_score
             return {
                 "page": chosen_page,
@@ -488,7 +517,8 @@ class Retriever:
             }
 
         reranker = getattr(self, "reranker", None)
-        if reranker is not None:
+        use_rerank = reranker is not None and self._low_confidence(base_dense, order)
+        if use_rerank and reranker is not None:
             # 粗召回 top-N 交给 CrossEncoder 精排，再取 top_k
             recall_n = max(self.top_k, getattr(self, "rerank_top_n", RERANK_TOP_N))
             shortlist = order[:recall_n]

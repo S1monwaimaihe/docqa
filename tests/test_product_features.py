@@ -1,5 +1,7 @@
 import time
 
+import pytest
+
 import totp as totp_mod
 from auth import UserStore
 from tests.helpers import make_pdf
@@ -195,3 +197,87 @@ def test_shared_rate_limit_across_store_instances(tmp_path):
     finally:
         a.close()
         b.close()
+
+
+def test_api_rate_limit_returns_429_and_audits(doc_client):
+    c = doc_client
+    token = _token(c, "tester")
+    h = {"Authorization": f"Bearer {token}"}
+    statuses: list[int] = []
+    for _ in range(25):
+        r = c.post("/auth/register", json={"username": "x", "password": "short"})
+        statuses.append(r.status_code)
+        if r.status_code == 429:
+            break
+    assert statuses[-1] == 429 and 400 in statuses
+    items = c.get("/admin/audit?limit=50", headers=h).json()["items"]
+    assert any(it["event"] == "rate_limited" for it in items)
+    # 反馈限流也走共享存储（当前未耗尽 60 次/分钟上限）
+    assert c.post("/feedback", json={"rating": 1, "question": "q", "answer": "a"}, headers=h).status_code == 201
+
+
+def test_password_policy_and_store_error_branches(tmp_path):
+    from auth import validate_password, verify_password
+
+    with pytest.raises(ValueError, match="128"):
+        validate_password("a1" * 65)
+    with pytest.raises(ValueError, match="常见"):
+        validate_password("password1")
+    with pytest.raises(ValueError, match="字母和数字"):
+        validate_password("abcdefgh")
+    with pytest.raises(ValueError, match="用户名"):
+        validate_password("alice12345", "alice")
+    assert validate_password("goodpass123", "alice") == "goodpass123"
+    assert verify_password("x", "md5$1$aa$bb") is False
+
+    store = UserStore(str(tmp_path / "u.sqlite"))
+    try:
+        assert store.login_lock_remaining("nobody") == 0
+        with pytest.raises(ValueError, match="角色"):
+            store.register("bob", "password123", role="root")
+        with pytest.raises(ValueError, match="用户不存在"):
+            store.change_password("nope", "password123", "newpass123")
+        with pytest.raises(ValueError, match="用户不存在"):
+            store.reset_password("nope", "newpass123")
+        with pytest.raises(ValueError, match="用户不存在"):
+            store.set_role("nope", "admin")
+        with pytest.raises(ValueError, match="用户不存在"):
+            store.set_email("nope", "a@b.c")
+        with pytest.raises(ValueError, match="用户不存在"):
+            store.set_disabled("nope", True)
+        user, _ = store.register("alice", "password123")
+        with pytest.raises(ValueError, match="角色"):
+            store.set_role(user["id"], "bad")
+        with pytest.raises(ValueError, match="用户不存在"):
+            store.delete_user("nope")
+        assert store.verify_token("bad.token") is None
+        assert store.verify_token("abc.def") is None
+    finally:
+        store.close()
+
+
+def test_profile_feedback_document_and_session_error_branches(doc_client):
+    c = doc_client
+    token = _token(c, "tester")
+    h = {"Authorization": f"Bearer {token}"}
+    assert c.patch("/auth/profile", json={"email": "bad"}, headers=h).status_code == 400
+    assert c.post("/feedback", json={"rating": 1, "question": " ", "answer": " "}, headers=h).status_code == 400
+    assert c.post("/auth/totp/disable", json={"password": "password123"}, headers=h).status_code == 400
+    assert c.post("/auth/totp/enable", json={"code": "000000"}, headers=h).status_code == 400
+    assert c.post("/sessions/nope/share", headers=h).status_code == 404
+    assert c.delete("/sessions/nope/shares/x", headers=h).status_code == 404
+    assert c.get("/sessions/nope/export/html", headers=h).status_code == 404
+    sid = c.post("/sessions", headers=h).json()["id"]
+    assert c.delete(f"/sessions/{sid}/shares/nope", headers=h).status_code == 404
+    assert c.post("/documents", files={"file": ("a.txt", b"hi", "text/plain")}, headers=h).status_code == 400
+    assert c.post("/documents", files={"file": ("a.pdf", b"", "application/pdf")}, headers=h).status_code == 400
+    assert c.post("/documents", files={"file": ("a.pdf", b"notpdf", "application/pdf")}, headers=h).status_code == 400
+    pdf = make_pdf("CT-001 errors")
+    up = c.post("/documents", files={"file": ("dup.pdf", pdf, "application/pdf")}, headers=h)
+    assert up.status_code == 201
+    doc_id = up.json()["id"]
+    assert c.post("/documents", files={"file": ("dup.pdf", pdf, "application/pdf")}, headers=h).status_code == 409
+    assert c.get(f"/documents/{doc_id}/pages/99", headers=h).status_code == 404
+    assert c.get(f"/documents/{doc_id}/pages/1/images/0?variant=bad", headers=h).status_code == 400
+    assert c.get("/documents/nope/pages/1", headers=h).status_code == 404
+    assert c.get("/documents/nope/pages/1/images", headers=h).status_code == 404

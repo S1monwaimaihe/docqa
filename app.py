@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTex
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from auth import TOKEN_TTL_SECONDS, RateLimiter, UserStore
+from auth import TOKEN_TTL_SECONDS, UserStore
 from citations import grounding_issues
 from config import settings
 from conversation import ConversationStore
@@ -53,8 +53,6 @@ upload_gate = IngestGate(
 )
 MAX_UPLOAD_BYTES = settings.max_upload_bytes
 COOKIE_NAME = "docqa_token"
-login_limiter = RateLimiter(20, 60)
-register_limiter = RateLimiter(20, 60)
 
 
 def _metrics_db_path() -> str:
@@ -69,8 +67,6 @@ def _metrics_db_path() -> str:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global retriever, conversations, users, upload_watcher, upload_executor
-    login_limiter.reset()
-    register_limiter.reset()
     upload_gate.reset()
     upload_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="upload-job")
     metrics.attach_shared(_metrics_db_path())
@@ -522,8 +518,10 @@ def _client_ip(request: Request) -> str:
 
 
 def _rate_limit_or_429(prefix: str, request: Request, limit: int = 20, window: float = 60.0) -> None:
+    """按 IP 的共享限流（SQLite，跨 worker 生效）。"""
     store = _require_users()
     if not store.rate_limit_allow(f"{prefix}:{_client_ip(request)}", limit, window):
+        _audit("rate_limited", request=request, detail=f"{prefix};limit={limit}/{window:g}s")
         raise HTTPException(status_code=429, detail="请求过于频繁，请稍后再试")
 
 
@@ -1080,6 +1078,7 @@ def list_documents(user: dict = Depends(_current_user)) -> DocumentList:
 
 @app.post("/documents", status_code=201, response_model=DocumentOut)
 def upload_document(request: Request, file: UploadFile = File(...), user: dict = Depends(_current_user)) -> DocumentOut:
+    _rate_limit_or_429("upload", request, limit=30, window=60.0)
     rt = _require_retriever()
     data = file.file.read()
     filename = _validate_pdf_upload(file.filename or "document.pdf", data)
@@ -1148,8 +1147,11 @@ def _execute_upload_job(job_id: str, owner_id: str, filename: str, data: bytes, 
 
 @app.post("/documents/uploads", status_code=202, response_model=UploadJobsOut)
 def upload_documents_batch(
-    files: list[UploadFile] = File(...), user: dict = Depends(_current_user)
+    request: Request,
+    files: list[UploadFile] = File(...),
+    user: dict = Depends(_current_user),
 ) -> UploadJobsOut:
+    _rate_limit_or_429("upload-batch", request, limit=20, window=60.0)
     rt = _require_retriever()
     store = _require_users()
     if not files:
@@ -1236,6 +1238,7 @@ def replace_document(
     file: UploadFile = File(...),
     user: dict = Depends(_current_user),
 ) -> DocumentOut:
+    _rate_limit_or_429("document-replace", request, limit=20, window=60.0)
     rt = _require_retriever()
     existing = rt.store.get_document(doc_id, user["id"])
     if existing is None:
@@ -1378,6 +1381,7 @@ def get_document_page(doc_id: str, page: int, user: dict = Depends(_current_user
 
 @app.post("/feedback", status_code=201)
 def submit_feedback(req: FeedbackRequest, request: Request, user: dict = Depends(_current_user)) -> dict:
+    _rate_limit_or_429("feedback", request, limit=60, window=60.0)
     if req.rating not in (-1, 1):
         raise HTTPException(status_code=400, detail="rating 只能为 1（赞）或 -1（踩）")
     if not req.question.strip() and not req.answer.strip():

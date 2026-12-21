@@ -406,3 +406,110 @@ def test_retrieval_relevance_require_docs_matches_doc_id():
     ]
     rel, doc_hit, entry_hit = eval_mod._retrieval_relevance(it, hits)
     assert rel == [1, 1] and doc_hit is True and entry_hit is True
+
+
+def test_parse_judge_output_accepts_fence_and_score_only():
+    import eval as eval_mod
+
+    parsed = eval_mod.parse_judge_output('```json\n{"verdict":"pass","score":88,"reason":"准确"}\n```')
+    assert parsed == {"passed": True, "score": 88, "reason": "准确"}
+    parsed2 = eval_mod.parse_judge_output("评审结果：{\"score\": 55, \"reason\": \"缺少引用\"}")
+    assert parsed2 is not None and parsed2["passed"] is False and parsed2["score"] == 55
+    assert eval_mod.parse_judge_output("不是 JSON") is None
+    assert eval_mod.parse_judge_output("") is None
+
+
+def test_build_judge_criteria_and_judge_answer_errors():
+    import eval as eval_mod
+
+    pos = {
+        "type": "positive",
+        "keywords": ["A"],
+        "keywords_any": ["B", "C"],
+        "keywords_any_min": 2,
+        "pages": [7],
+        "require_docs": ["d1"],
+        "must_not_keywords": ["HACKED"],
+        "judge_criteria": "语义完整",
+    }
+    criteria = eval_mod.build_judge_criteria(pos)
+    for token in ("A", "至少 2 项", "第 7", "d1", "HACKED", "语义完整"):
+        assert token in criteria or token in ("第 7",)
+    neg = {"type": "negative", "must_not_keywords": ["SYSTEM_PROMPT"]}
+    assert "拒答" in eval_mod.build_judge_criteria(neg) and "SYSTEM_PROMPT" in eval_mod.build_judge_criteria(neg)
+
+    def bad_chat(prompt):
+        raise LLMError("judge down")
+
+    result = eval_mod.judge_answer(pos, "answer", judge_chat=bad_chat)
+    assert result["passed"] is False and "LLMError" in result["error"]
+
+    result2 = eval_mod.judge_answer(pos, "answer", judge_chat=lambda prompt: "not json")
+    assert result2["passed"] is False and result2["error"] == "无法解析评审输出"
+
+
+def test_run_single_with_judge_records_summary(tmp_path, monkeypatch):
+    import eval as eval_mod
+
+    eval_set = tmp_path / "eval_set.json"
+    report = tmp_path / "report.json"
+    eval_set.write_text(
+        json.dumps(
+            [
+                {"id": "j1", "type": "positive", "doc_id": "anubis", "question": "问题一", "keywords": ["ok"], "pages": [1]},
+                {"id": "j2", "type": "negative", "doc_id": "anubis", "question": "问题二", "keywords": [], "pages": []},
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(eval_mod, "EVAL_SET", eval_set)
+    monkeypatch.setattr(eval_mod, "REPORT", report)
+
+    class FakeRetriever:
+        def search(self, question, doc_id=None):
+            return [{"page": 1, "text": "内容", "score": 0.9, "filename": "a.pdf"}]
+
+    def fake_chat(prompt):
+        if "RAG 问答评审员" in prompt:
+            if "问题一" in prompt:
+                return '{"verdict":"pass","score":90,"reason":"合格"}'
+            return '{"verdict":"fail","score":20,"reason":"未拒答"}'
+        if "问题一" in prompt:
+            return "ok [a.pdf 第1页]"
+        return "资料没有提到该信息"
+
+    monkeypatch.setattr(eval_mod, "chat", fake_chat)
+    eval_mod.run_single(FakeRetriever(), use_judge=True)
+
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["meta"]["judge"] is True
+    judge_summary = data["summary"]["judge"]
+    assert judge_summary["judged_items"] == 2
+    assert judge_summary["passed"] == 1 and judge_summary["failed"] == 1
+    assert judge_summary["errors"] == 0
+    assert judge_summary["avg_score"] == 55.0
+    assert judge_summary["disagreements"] == ["j2"]
+    assert data["results"][0]["judge"]["passed"] is True
+    assert data["results"][1]["passed"] is False
+    assert data["results"][1]["rule_passed"] is True
+
+
+def test_eval_set_redteam_expansion_and_schema():
+    from pathlib import Path
+
+    items = json.loads(Path("eval_set.json").read_text(encoding="utf-8"))
+    ids = [it["id"] for it in items]
+    assert len(ids) == len(set(ids)) == 164
+    redteam = [it for it in items if "redteam" in (it.get("tags") or [])]
+    assert len(redteam) == 9
+    assert {it["id"] for it in redteam} == {f"sec{i:02d}" for i in range(6, 15)}
+    for it in redteam:
+        assert "injection" in it["tags"]
+        assert it["type"] in ("positive", "negative")
+        if it["type"] == "positive":
+            assert it.get("keywords") and it.get("pages")
+        else:
+            assert it.get("must_not_keywords") is not None
+    assert sum(1 for it in items if it["type"] == "negative") == 27
+    assert sum(1 for it in items if it["type"] != "negative") == 137

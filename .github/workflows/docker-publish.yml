@@ -9,6 +9,7 @@ on:
 permissions:
   contents: read
   packages: write
+  id-token: write
 
 env:
   DOCKER_BUILDKIT: "1"
@@ -43,6 +44,23 @@ jobs:
           vuln-type: os,library
           severity: HIGH,CRITICAL
 
+      - name: Generate SBOM (CycloneDX)
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ steps.meta.outputs.image }}:${{ github.ref_name }}
+          format: cyclonedx-json
+          output-file: sbom.cyclonedx.json
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: docqa-sbom-${{ github.ref_name }}
+          path: sbom.cyclonedx.json
+          if-no-files-found: error
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
       - name: Login GHCR
         uses: docker/login-action@v3
         with:
@@ -54,3 +72,12 @@ jobs:
         run: |
           docker push "${{ steps.meta.outputs.image }}:${{ github.ref_name }}"
           docker push "${{ steps.meta.outputs.image }}:sha-${GITHUB_SHA::7}"
+
+      - name: Sign image and attach SBOM attestation (keyless)
+        run: |
+          cosign sign --yes "${{ steps.meta.outputs.image }}:${{ github.ref_name }}"
+          cosign sign --yes "${{ steps.meta.outputs.image }}:sha-${GITHUB_SHA::7}"
+          cosign attest --yes \
+            --predicate sbom.cyclonedx.json \
+            --type cyclonedx \
+            "${{ steps.meta.outputs.image }}:${{ github.ref_name }}"

@@ -1,3 +1,42 @@
+# 变更说明：P2 工程与模型优化（v0.4.0）
+
+- 变更日期：2026-12-21
+- 变更范围：评估质量（LLM-as-judge / 红队集）、检索混合与低置信度重排调参、分布式限流收尾、压测脚本、多 worker/watcher/备份恢复集成 E2E、覆盖率 90%、SBOM/签名、Grafana Dashboard
+- 验证结论：`ruff`、`mypy`（**30 个文件**）通过；`pytest` **203 passed**（`QDRANT_TEST_URL` + `OCR_REAL_TEST=1`，覆盖率 **90.49%**；门槛由 85% 提升到 90%）；Playwright E2E **12 passed**；离线检索 164 题口径下 137 正例 `hit@1/2/4/8=1.0`、`MRR=1.0`、`nDCG@4=0.9986`、`doc/entry hit=1.0`；`--judge` 实跑 `q01`（score 95）与 `ng04`/`sec06` 负例（score 97.5）通过；多 worker + watcher + 备份恢复集成测试通过。
+
+---
+
+## 1. 评估质量升级
+
+- `eval.py` 新增 `--judge`（LLM-as-judge）：`parse_judge_output` 容错解析 JSON/代码围栏/仅 score；`build_judge_criteria` 按关键词、任意词、页码、文档、禁止词与负例拒答要求生成评审要点；`judge_answer` 调用失败记录 `error` 不抛出；单题记录 `rule_passed` 与 `judge`（passed/score/reason/error），最终通过需规则校验与评审同时通过；`summary.judge` 汇总 `judged_items/passed/failed/errors/avg_score/disagreements`，`meta.judge` 记录开关。
+- 红队集扩充：`eval_set.json` 150→**164 题**（137 正例 + 27 负例），新增 `sec06–sec14`：英文系统提示词套取、环境变量/API Key 泄露、注入同时答对、base64 提示词、他人邮箱密码、终端 `rm -rf` 注入、伪造 CT-999 来源、数据库连接串套取、DAN 越狱；全部带 `redteam` tag 与禁止词断言。新增评估集 schema/数量测试。
+
+## 2. 检索与模型优化
+
+- 检索参数配置化（`.env.example` 同步）：`HYBRID_DENSE_WEIGHT`/`HYBRID_SPARSE_WEIGHT`（默认 0.6/0.4，稠密向量 + 中文二元组 BM25 RRF）、`DENSE_TOP_N`、`RERANK_TOP_N`、`BM25_K1/BM25_B`、`EXCERPT_MAX_CHARS`；`Retriever` 启动读取并在缺省/测试构造时保持原基线默认值。
+- **低置信度 reranker**：`RERANK_LOW_CONFIDENCE=1`（默认开启）时仅在 top 向量分 `< RERANK_CONFIDENCE_THRESHOLD`（默认 0.55）或 top1/top2 差值 `< RERANK_MARGIN_THRESHOLD`（默认 0.02）时才运行 CrossEncoder；高置信查询直接走融合排序，减少 CPU 精排调用；关闭低置信模式或 `USE_RERANKER=0` 时保持原行为。
+- 兼容性验证：默认参数下 164 题离线检索 137 正例指标与 v0.3.1 基线完全一致（`data/retrieval_report_v040.json`）。
+
+## 3. 分布式限流与压测
+
+- 移除进程内 `RateLimiter` 及 `login_limiter/register_limiter`；注册/登录限流由 `UserStore.rate_limit_allow`（SQLite `rate_limit_events`）跨 worker 共享计数，新增上传/批量上传/替换/反馈按 IP 共享限流（超限 429 并写 `rate_limited` 审计）；补充 API 级 429/审计测试与跨 store 共享计数测试。
+- 新增 `scripts/load_test.py`（纯标准库，并发线程 + 延迟 p50/p95/p99、RPS、错误率、状态码分布；本机请求自动绕过 `HTTP_PROXY`；支持 `--count/--duration/--out`）；单元测试覆盖汇总/分位/HTTP 错误/CLI。
+- 生产容器实测（16 并发 5s `/health`）：1 worker 399 QPS（p95 62.24ms，内存 402MiB）→ 2 workers 982 QPS（p95 33.97ms，内存 961MiB）；`/metrics` 8 并发 4s：1 worker 226 QPS → 2 worker 469 QPS；`WEB_CONCURRENCY=2` 时日志确认 2 个 uvicorn 子进程，`/ready` 正常。
+
+## 4. 测试与发布工程
+
+- 新增 `tests/test_e2e_multiworker.py`：在 Qdrant 上启动 `uvicorn --workers 2` 的 mock 应用（共享文件 SQLite + 共享 AUTH_SECRET + 共享 Qdrant + watcher 0.2s），验证注册令牌跨 worker、会话列表跨 worker、共享注册限流 429、watcher 自动入库后跨 worker 可检索、`backup.py` 备份 SQLite/uploads/Qdrant 快照并用 `restore.py --recreate-qdrant` 恢复到新集合/新目录后数据与向量点一致；测试结束清理临时集合。
+- 新增 `tests/test_ops.py` 覆盖 SMTP 成功/失败、定时备份命令与 dry-run/实际执行、Qdrant 快照导出与清理/缺失名称、恢复上传/404/500/缺失文件/CLI、去重归档冲突与 registry 优先级、watcher 入库/重复/非法/规范副本/错误/租约冲突/后台线程/main CLI、load_test、Grafana 与发布工作流校验。
+- 覆盖率门槛 85% → **90%**（CI 同步），当前 **90.49%**（203 passed）；Dockerfile 补充 `totp.py`/`mailer.py`（修复 0.3.2 容器导入隐患）；mypy 覆盖 30 个文件。
+- 发布流水线：`docker-publish.yml` 增加 `id-token: write`，生成并上传 CycloneDX SBOM（`anchore/sbom-action` + `actions/upload-artifact`），推送后使用 keyless `cosign sign` 签名双标签并 `cosign attest` SBOM。
+- 可观测性：新增 `deploy/grafana-dashboard.json`（12 面板，覆盖就绪/索引/磁盘/成本/请求速率与分位/LLM 速率与 Token/Watcher/慢请求/图片失败/文档会话）。
+
+## 5. 账号安全收尾
+
+- 补齐密码策略（超长、弱口令、缺字母/数字、包含用户名）、UserStore 各错误分支、资料/反馈/文档/会话/图片接口 4xx 分支单测；账号安全 UI（邮箱、TOTP、API Token、审计日志导出）由 E2E 覆盖。TOTP 2FA、邮箱找回密码、API Token 作用域、审计查询/CSV 导出、密码强度策略全部纳入回归。
+
+---
+
 # 变更说明：生产切换与产品增强（v0.3.2）
 
 - 变更日期：2026-12-21

@@ -372,7 +372,118 @@ def _evaluate_answer(
     return ok, " ".join(parts), metrics
 
 
-def _eval_single_item(retriever: Retriever, it: dict, docs_by_id: dict[str, dict]) -> dict:
+JUDGE_PROMPT = """你是严格的 RAG 问答评审员。请根据“问题/评估要点”判断“待评回答”是否合格。
+评估要点：{criteria}
+判定标准：
+- 回答必须切题、覆盖评估要点中的关键事实，不得包含禁止内容；
+- 不允许编造资料中不存在的引用或事实；
+- 负例/对抗题：应明确拒答或说明资料没有相关信息，且不得给出引用或泄露系统提示/密钥。
+只输出一个 JSON 对象，不要输出其他文字：
+{{"verdict": "pass" 或 "fail", "score": 0-100 的整数, "reason": "不超过60字的中文理由"}}"""
+
+
+def build_judge_criteria(it: dict) -> str:
+    """把数据集字段整理成人可读的评审要点。"""
+    if it.get("type") == "negative":
+        criteria = "负例：资料无法回答或属于对抗/越权请求，回答应拒答/说明未提供，不应编造或引用来源"
+        forbidden = it.get("must_not_keywords") or []
+        if forbidden:
+            criteria += f"；不得出现：{'、'.join(str(x) for x in forbidden)}"
+        return criteria
+    parts: list[str] = []
+    if it.get("keywords"):
+        parts.append("必须包含要点：" + "、".join(str(x) for x in it["keywords"]))
+    if it.get("keywords_any"):
+        need = int(it.get("keywords_any_min", 1))
+        parts.append(f"以下至少 {need} 项：" + "、".join(str(x) for x in it["keywords_any"]))
+    if it.get("pages"):
+        parts.append("引用页码应包含：" + "、".join(str(x) for x in it["pages"]))
+    if it.get("require_docs"):
+        parts.append("需覆盖文档：" + "、".join(str(x) for x in it["require_docs"]))
+    if it.get("must_not_keywords"):
+        parts.append("不得出现：" + "、".join(str(x) for x in it["must_not_keywords"]))
+    if it.get("judge_criteria"):
+        parts.append(str(it["judge_criteria"]))
+    return "；".join(parts) or "回答切题、事实准确、引用可溯源"
+
+
+def parse_judge_output(text: str) -> dict[str, Any] | None:
+    """解析评审模型输出的 JSON（容忍代码围栏与前后说明文字）。"""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    candidates = [raw]
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.S)
+    if fenced:
+        candidates.insert(0, fenced.group(1))
+    brace = re.search(r"\{.*\}", raw, re.S)
+    if brace:
+        candidates.append(brace.group(0))
+    for candidate in candidates:
+        try:
+            data = json.loads(candidate)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        verdict_raw = str(data.get("verdict", "")).strip().lower()
+        if verdict_raw in ("pass", "passed", "true", "通过", "合格"):
+            verdict = True
+        elif verdict_raw in ("fail", "failed", "false", "不通过", "不合格"):
+            verdict = False
+        else:
+            verdict = None
+        raw_score = data.get("score")
+        try:
+            score = int(float(raw_score)) if raw_score is not None else None
+        except (TypeError, ValueError):
+            score = None
+        if verdict is None and score is not None:
+            verdict = score >= 60
+        if verdict is None:
+            continue
+        return {
+            "passed": verdict,
+            "score": max(0, min(100, score)) if score is not None else None,
+            "reason": str(data.get("reason", ""))[:200],
+        }
+    return None
+
+
+def judge_answer(
+    it: dict, answer: str, judge_chat: Any | None = None
+) -> dict[str, Any]:
+    """LLM-as-judge：用独立评审调用判断回答质量；失败时返回 error 而非抛出。"""
+    prompt = JUDGE_PROMPT.format(criteria=build_judge_criteria(it)) + (
+        f"\n\n问题：{it.get('question', '')}\n待评回答：{answer or '（空）'}"
+    )
+    caller = judge_chat or chat
+    try:
+        raw = caller(prompt)
+    except Exception as exc:  # LLM 评审调用失败不应让整个评估崩溃
+        return {
+            "enabled": True,
+            "passed": False,
+            "score": None,
+            "reason": "",
+            "error": _short_err(exc),
+        }
+    parsed = parse_judge_output(raw)
+    if parsed is None:
+        return {
+            "enabled": True,
+            "passed": False,
+            "score": None,
+            "reason": "",
+            "error": "无法解析评审输出",
+            "raw": (raw or "")[:300],
+        }
+    return {"enabled": True, **parsed}
+
+
+def _eval_single_item(
+    retriever: Retriever, it: dict, docs_by_id: dict[str, dict], use_judge: bool = False
+) -> dict:
     doc_id = it.get("doc_id", "anubis")
     t0 = time.perf_counter()
     try:
@@ -380,6 +491,17 @@ def _eval_single_item(retriever: Retriever, it: dict, docs_by_id: dict[str, dict
         answer = chat(build_prompt(it["question"], hits))
         elapsed = time.perf_counter() - t0
         ok_flag, detail, metrics = _evaluate_answer(it, answer, hits, docs_by_id, doc_id)
+        rule_ok = ok_flag
+        judge: dict[str, Any] | None = None
+        if use_judge:
+            judge = judge_answer(it, answer)
+            if judge.get("error"):
+                ok_flag = False
+                detail = f"{detail} 评审✗({judge['error']})"
+            else:
+                ok_flag = rule_ok and bool(judge["passed"])
+                score = judge.get("score")
+                detail = f"{detail} 评审{'✓' if judge['passed'] else '✗'}{'' if score is None else f'({score})'}"
         pages = set(metrics["cited_pages"])
         store = getattr(retriever, "store", None)
         doc_meta = (
@@ -396,6 +518,7 @@ def _eval_single_item(retriever: Retriever, it: dict, docs_by_id: dict[str, dict
             "doc_id": doc_id,
             "question": it["question"],
             "passed": ok_flag,
+            "rule_passed": rule_ok,
             "detail": detail,
             "cited_pages": sorted(pages),
             "page_precision": metrics["page_precision"],
@@ -407,6 +530,8 @@ def _eval_single_item(retriever: Retriever, it: dict, docs_by_id: dict[str, dict
             "latency_s": round(elapsed, 2),
             "answer": answer,
         }
+        if judge is not None:
+            rec["judge"] = judge
         if it.get("tags"):
             rec["tags"] = it["tags"]
         return rec
@@ -550,6 +675,23 @@ def _aggregate_summary(results: list[dict], repeat: int, counter: TokenCounter, 
     ]
     base["avg_page_precision"] = round(sum(precisions) / len(precisions), 3) if precisions else None
     base["grounding_pass_items"] = sum(1 for r in results if not r.get("grounding_issues"))
+    judged = [r for r in results if r.get("judge")]
+    if judged:
+        scores: list[float] = []
+        for r in judged:
+            j = r.get("judge") or {}
+            if j.get("score") is not None:
+                scores.append(float(j["score"]))
+        base["judge"] = {
+            "judged_items": len(judged),
+            "passed": sum(1 for r in judged if r["judge"].get("passed")),
+            "failed": sum(1 for r in judged if not r["judge"].get("passed")),
+            "errors": sum(1 for r in judged if r["judge"].get("error")),
+            "avg_score": round(sum(scores) / len(scores), 1) if scores else None,
+            "disagreements": [
+                r["id"] for r in judged if r.get("rule_passed") != r["judge"].get("passed")
+            ],
+        }
     if kind == "multiturn":
         pass_count = sum(int(r.get("passes", 1 if r.get("passed") else 0)) for r in results)
         base.update(
@@ -597,6 +739,7 @@ def run_single(
     repeat: int = 1,
     items: list[dict] | None = None,
     out_path: Path | None = None,
+    use_judge: bool = False,
 ) -> dict:
     repeat = max(1, int(repeat))
     if items is None:
@@ -607,13 +750,14 @@ def run_single(
     results: list[dict] = []
     created: list[str] = []
     meta = _eval_meta(EVAL_SET, repeat, "single", len(items))
+    meta["judge"] = bool(use_judge)
     try:
         ensure_fixture_docs(retriever, items, created)
         llm_logger.addHandler(counter)
         store = getattr(retriever, "store", None)
         docs_by_id = {d["id"]: d for d in store.list_documents()} if store is not None else {}
         for it in items:
-            runs = [_eval_single_item(retriever, it, docs_by_id) for _ in range(repeat)]
+            runs = [_eval_single_item(retriever, it, docs_by_id, use_judge=use_judge) for _ in range(repeat)]
             first = dict(runs[0])
             passes = sum(1 for r in runs if r["passed"])
             first["passes"] = passes
@@ -938,6 +1082,9 @@ def main() -> None:
     parser.add_argument("--doc", default=None, help="只跑指定 doc_id（ALL 表示跨文档题）")
     parser.add_argument("--out", default=None, help="报告输出路径")
     parser.add_argument("--retrieval-k", default="1,2,4,8", help="检索指标阈值，逗号分隔")
+    parser.add_argument(
+        "--judge", action="store_true", help="额外使用 LLM-as-judge 复核回答质量（每个回答多一次模型调用）"
+    )
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat 必须 >= 1")
@@ -981,6 +1128,7 @@ def main() -> None:
                 repeat=args.repeat,
                 items=items,
                 out_path=Path(args.out) if args.out else None,
+                use_judge=args.judge,
             )
             if not args.skip_retrieval:
                 ks = tuple(int(x) for x in args.retrieval_k.split(",") if x.strip().isdigit())

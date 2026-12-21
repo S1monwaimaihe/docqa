@@ -1,6 +1,6 @@
 [project]
 name = "docqa"
-version = "0.3.2"
+version = "0.4.0"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.168.1",
@@ -82,6 +82,10 @@ files = [
     "scripts/migrate_to_named_volume.py",
     "scripts/prune_images.py",
     "scripts/restore.py",
+    "scripts/load_test.py",
+    "scripts/scheduled_backup.py",
+    "mailer.py",
+    "totp.py",
 ]
 check_untyped_defs = true
 no_implicit_optional = true

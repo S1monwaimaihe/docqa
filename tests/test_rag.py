@@ -313,6 +313,7 @@ def test_search_reranker_reorders_candidates():
     r = make_retriever(hits, top_k=2)
     r.rerank_top_n = 4
     r.reranker = FakeReranker()
+    r.rerank_low_confidence = False
     got = r.search("任意问题")
     assert [h["page"] for h in got] == [4, 3]
     assert got[0]["score"] == pytest.approx(9.5)
@@ -374,3 +375,74 @@ def test_document_code_pair_boost_prefers_matching_document():
     r = make_retriever(hits, top_k=4)
     got = r.search("anubis 的 T-072 和 Mirage 的 CT-013 分别是什么战术？")
     assert [h["page"] for h in got[:2]] == [184, 22]
+
+
+def test_low_confidence_reranker_skips_high_confidence_and_triggers_low():
+    class CountingReranker(FakeReranker):
+        def __init__(self):
+            self.calls = 0
+
+        def predict(self, pairs):
+            self.calls += 1
+            return super().predict(pairs)
+
+    high = [
+        make_hit("p1", 1, "普通内容一", 0.9),
+        make_hit("p2", 2, "普通内容二", 0.5),
+        make_hit("p3", 3, "次优内容", 0.3),
+        make_hit("p4", 4, "目标内容", 0.1),
+    ]
+    r = make_retriever(high, top_k=2)
+    rr = CountingReranker()
+    r.reranker = rr
+    r.rerank_top_n = 4
+    r.rerank_low_confidence = True
+    r.rerank_confidence_threshold = 0.55
+    r.rerank_margin_threshold = 0.02
+    got = r.search("任意问题")
+    assert rr.calls == 0
+    assert [h["page"] for h in got] == [1, 2]
+    assert all(h["rerank_score"] is None for h in got)
+
+    low = [
+        make_hit("p1", 1, "普通内容一", 0.40),
+        make_hit("p2", 2, "普通内容二", 0.38),
+        make_hit("p3", 3, "次优内容", 0.30),
+        make_hit("p4", 4, "目标内容", 0.10),
+    ]
+    r2 = make_retriever(low, top_k=2)
+    rr2 = CountingReranker()
+    r2.reranker = rr2
+    r2.rerank_top_n = 4
+    r2.rerank_low_confidence = True
+    got2 = r2.search("任意问题")
+    assert rr2.calls == 1
+    assert [h["page"] for h in got2] == [4, 3]
+    assert got2[0]["rerank_score"] == pytest.approx(9.5)
+
+
+def test_hybrid_weights_can_bias_between_dense_and_sparse():
+    hits = [
+        make_hit("p1", 1, "完全无关的说明文字", 0.90),
+        make_hit("p2", 2, "目标词 命中词面", 0.80),
+    ]
+    dense_only = make_retriever(hits, top_k=2)
+    dense_only.dense_weight = 1.0
+    dense_only.sparse_weight = 0.0
+    assert [h["page"] for h in dense_only.search("目标词")] == [1, 2]
+
+    sparse_only = make_retriever(hits, top_k=2)
+    sparse_only.dense_weight = 0.0
+    sparse_only.sparse_weight = 1.0
+    got = sparse_only.search("目标词")
+    assert got[0]["page"] == 2
+
+
+def test_excerpt_max_setting_is_respected():
+    text = "CT-001 手枪局 | Navi清A外-41 这是一段很长的说明文字用于测试摘录长度限制"
+    hits = [make_hit("p7", 7, text, 1.0, codes=["CT-001"])]
+    r = make_retriever(hits, top_k=1)
+    r.excerpt_max = 40
+    got = r.search("CT-001 的战术名称是什么？")
+    assert len(got[0]["excerpt"]) <= 40
+    assert got[0]["excerpt"] == text[got[0]["excerpt_start"] : got[0]["excerpt_end"]]

@@ -172,3 +172,28 @@ def test_migrate_to_named_volume_plan_and_apply(tmp_path):
     runs = [c for c in calls if c[:2] == ["docker", "run"]]
     assert len(runs) == 3
     assert any("1000:1000" in " ".join(c) for c in runs)
+
+
+def test_load_test_summarize_and_run(monkeypatch):
+    from scripts import load_test as lt
+
+    summary = lt.summarize([10.0, 20.0, 30.0, 40.0], [200, 200, 500, "error:TimeoutError"], 2.0, ["x"])
+    assert summary["requests"] == 4
+    assert summary["errors"] == 2 and summary["error_rate"] == 0.5
+    assert summary["status_counts"] == {"200": 2, "500": 1, "error:TimeoutError": 1}
+    assert summary["latency_ms"]["p50"] == 25.0
+    assert summary["latency_ms"]["max"] == 40.0
+    assert lt.percentile([], 95) == 0.0
+    assert lt.percentile([5.0], 95) == 5.0
+
+    calls: list[str] = []
+
+    def fake_request(url, **kwargs):
+        calls.append(url)
+        return 200, 3.5
+
+    monkeypatch.setattr(lt, "_request_once", fake_request)
+    result = lt.run_load("http://example.test", "/health", concurrency=4, count=20, duration=0)
+    assert result["requests"] == 20 and result["errors"] == 0
+    assert result["status_counts"] == {"200": 20}
+    assert len(calls) == 20 and all(c.endswith("/health") for c in calls)
