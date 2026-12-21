@@ -24,7 +24,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --frozen --no-dev --no-install-project
 
 # 2) 再拷贝运行所需代码（data/ 与 .env 不进镜像，运行期挂载/注入）
-COPY app.py auth.py config.py proclock.py constants.py conversation.py entries.py images.py ingest.py llm.py log.py metrics.py ocr.py rag.py rewrite.py store.py watcher.py build_index.py ./
+COPY app.py auth.py citations.py config.py proclock.py constants.py conversation.py entries.py images.py ingest.py ingest_gate.py llm.py log.py metrics.py ocr.py rag.py rewrite.py store.py watcher.py build_index.py ./
 COPY static ./static
 COPY scripts ./scripts
 

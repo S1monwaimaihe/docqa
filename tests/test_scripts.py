@@ -102,3 +102,73 @@ def test_dedupe_uploads_keeps_canonical_and_archives(tmp_path):
     assert not (uploads / "original-name.pdf").exists()
     assert (archive / "original-name.pdf").is_file()
     assert (uploads / "doc1.pdf").is_file() and (uploads / "other.pdf").is_file()
+
+
+def test_backup_restore_with_separate_sqlite_dir(tmp_path):
+    import sqlite3
+
+    from scripts import backup as backup_mod
+    from scripts import restore as restore_mod
+
+    data = tmp_path / "data"
+    sqlite_dir = tmp_path / "sqlite"
+    (data / "uploads").mkdir(parents=True)
+    sqlite_dir.mkdir()
+    conn = sqlite3.connect(sqlite_dir / "registry.sqlite")
+    conn.execute("CREATE TABLE t (x TEXT)")
+    conn.execute("INSERT INTO t VALUES ('ok')")
+    conn.commit()
+    conn.close()
+    (data / "uploads" / "a.pdf").write_bytes(b"%PDF-a")
+
+    out = tmp_path / "bk"
+    manifest = backup_mod.backup_data(
+        data, out, include_qdrant=False, sqlite_dir=sqlite_dir
+    )
+    assert [f["name"] for f in manifest["sqlite_files"]] == ["registry.sqlite"]
+
+    target_data = tmp_path / "restored_data"
+    target_sqlite = tmp_path / "restored_sqlite"
+    result = restore_mod.restore_data(
+        out, target_data, include_qdrant=False, sqlite_dir=target_sqlite
+    )
+    assert result["sqlite_files"] == ["registry.sqlite"]
+    conn = sqlite3.connect(target_sqlite / "registry.sqlite")
+    try:
+        assert conn.execute("SELECT x FROM t").fetchone()[0] == "ok"
+    finally:
+        conn.close()
+    assert (target_data / "uploads" / "a.pdf").is_file()
+
+    assert backup_mod.prune_backups(tmp_path, keep=0) == []
+
+
+def test_migrate_to_named_volume_plan_and_apply(tmp_path):
+    from scripts import migrate_to_named_volume as mig
+
+    data = tmp_path / "data"
+    (data / "uploads").mkdir(parents=True)
+    (data / "images" / "doc").mkdir(parents=True)
+    (data / "registry.sqlite").write_bytes(b"db")
+    (data / ".auth_secret").write_text("secret", encoding="utf-8")
+    (data / "uploads" / "a.pdf").write_bytes(b"%PDF")
+
+    plans = mig.build_plan(data)
+    assert [p.volume for p in plans] == [mig.VOL_SQLITE, mig.VOL_UPLOADS, mig.VOL_IMAGES]
+    assert plans[0].labels == ["registry.sqlite", ".auth_secret"]
+
+    logged: list[str] = []
+    cmds = mig.migrate(plans, apply=False, log=logged.append)
+    assert len(cmds) == 3 and any("[dry-run]" in x for x in logged)
+
+    calls: list[list[str]] = []
+
+    def fake_runner(cmd: list[str]) -> int:
+        calls.append(cmd)
+        return 0
+
+    mig.migrate(plans, apply=True, runner=fake_runner, log=lambda _: None)
+    assert sum(1 for c in calls if c[:3] == ["docker", "volume", "create"]) == 3
+    runs = [c for c in calls if c[:2] == ["docker", "run"]]
+    assert len(runs) == 3
+    assert any("1000:1000" in " ".join(c) for c in runs)

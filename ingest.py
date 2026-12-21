@@ -1,11 +1,13 @@
 import hashlib
 import io
 import logging
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from pypdf import PdfReader
 
+from config import settings
 from constants import ID_RE
 from entries import group_entries
 from ocr import ocr_pil_image
@@ -66,13 +68,29 @@ def _ocr_page(page) -> str:
             pass
 
 
-def parse_pdf(data: bytes) -> list[dict]:
+def parse_pdf(
+    data: bytes,
+    *,
+    max_pages: int | None = None,
+    max_seconds: float | None = None,
+) -> list[dict]:
+    """解析 PDF 为页块；限制页数与解析总时长（超时在页间/OCR 后检查）。"""
+    page_limit = settings.max_pdf_pages if max_pages is None else max_pages
+    time_limit = settings.max_ingest_seconds if max_seconds is None else max_seconds
     reader = PdfReader(io.BytesIO(data))
+    total_pages = len(reader.pages)
+    if page_limit and page_limit > 0 and total_pages > page_limit:
+        raise ValueError(f"PDF 页数 {total_pages} 超过上限 {page_limit}")
+    deadline = time.monotonic() + time_limit if time_limit and time_limit > 0 else None
     chunks: list[dict] = []
     for page_no, page in enumerate(reader.pages, 1):
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError(f"PDF 解析超时（超过 {time_limit:g} 秒）")
         text = (page.extract_text() or "").strip()
         if not text:
             text = _ocr_page(page)
+            if deadline is not None and time.monotonic() > deadline:
+                raise TimeoutError(f"PDF 解析超时（超过 {time_limit:g} 秒）")
             if text:
                 logger.info("第%d页无文本，已通过 OCR 识别", page_no)
         if text:
@@ -123,7 +141,7 @@ def ingest_pdf(
     if existing_sha and existing_sha["id"] == doc_id and not replace:
         raise DuplicateDocumentError(doc_id)
 
-    chunks = parse_pdf(data)
+    chunks = parse_pdf(data, max_pages=settings.max_pdf_pages, max_seconds=settings.max_ingest_seconds)
     vectors = model.encode(
         [c["text"] for c in chunks],
         normalize_embeddings=True,

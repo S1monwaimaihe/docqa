@@ -117,6 +117,7 @@ def _row_user(row: sqlite3.Row) -> dict:
         "role": row["role"],
         "created_at": row["created_at"],
         "token_version": int(row["token_version"]) if "token_version" in row.keys() else 0,
+        "disabled": bool(row["disabled"]) if "disabled" in row.keys() else False,
     }
 
 
@@ -194,13 +195,11 @@ class UserStore:
                     created_at TEXT NOT NULL,
                     token_version INTEGER NOT NULL DEFAULT 0,
                     failed_attempts INTEGER NOT NULL DEFAULT 0,
-                    locked_until REAL NOT NULL DEFAULT 0
+                    locked_until REAL NOT NULL DEFAULT 0,
+                    disabled INTEGER NOT NULL DEFAULT 0
                 )"""
             )
-            self._db.execute(
-                "INSERT OR REPLACE INTO schema_meta(component, version) VALUES ('user_store', 2)"
-            )
-            self._db.commit()
+            version = 2
         elif version < 2:
             cols = {
                 str(r["name"])
@@ -218,8 +217,34 @@ class UserStore:
                 self._db.execute(
                     "ALTER TABLE users ADD COLUMN locked_until REAL NOT NULL DEFAULT 0"
                 )
+            version = 2
+        if version < 3:
+            cols = {
+                str(r["name"])
+                for r in self._db.execute("PRAGMA table_info(users)").fetchall()
+            }
+            if "disabled" not in cols:
+                self._db.execute(
+                    "ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0"
+                )
             self._db.execute(
-                "INSERT OR REPLACE INTO schema_meta(component, version) VALUES ('user_store', 2)"
+                """CREATE TABLE IF NOT EXISTS audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts TEXT NOT NULL,
+                    event TEXT NOT NULL,
+                    actor_id TEXT NOT NULL DEFAULT '',
+                    actor_username TEXT NOT NULL DEFAULT '',
+                    target_id TEXT NOT NULL DEFAULT '',
+                    target_username TEXT NOT NULL DEFAULT '',
+                    ip TEXT NOT NULL DEFAULT '',
+                    detail TEXT NOT NULL DEFAULT ''
+                )"""
+            )
+            version = 3
+        if version:
+            self._db.execute(
+                "INSERT OR REPLACE INTO schema_meta(component, version) VALUES ('user_store', ?)",
+                (version,),
             )
             self._db.commit()
 
@@ -321,6 +346,8 @@ class UserStore:
                 )
                 self._db.commit()
                 return None
+            if int(row["disabled"] or 0):
+                return None
             if int(row["failed_attempts"] or 0) or float(row["locked_until"] or 0):
                 self._db.execute(
                     "UPDATE users SET failed_attempts = 0, locked_until = 0 WHERE id = ?",
@@ -366,7 +393,7 @@ class UserStore:
         except Exception:
             return None
         user = self.get_user(sub)
-        if user is None:
+        if user is None or user.get("disabled"):
             return None
         if int(user.get("token_version", 0)) != version:
             return None
@@ -428,10 +455,12 @@ class UserStore:
                 raise ValueError("用户不存在")
             if row["role"] == "admin" and role != "admin":
                 admins = int(
-                    self._db.execute("SELECT COUNT(*) AS c FROM users WHERE role = 'admin'").fetchone()["c"]
+                    self._db.execute(
+                        "SELECT COUNT(*) AS c FROM users WHERE role = 'admin' AND disabled = 0"
+                    ).fetchone()["c"]
                 )
                 if admins <= 1:
-                    raise ValueError("不能降级最后一个管理员")
+                    raise ValueError("不能降级最后一个管理员（需保留至少一个活跃管理员）")
             self._db.execute("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
             self._db.commit()
         updated = self.get_user(user_id)
@@ -444,15 +473,84 @@ class UserStore:
             row = self._db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
             if row is None:
                 raise ValueError("用户不存在")
-            if row["role"] == "admin":
+            if row["role"] == "admin" and not int(row["disabled"] or 0):
                 admins = int(
-                    self._db.execute("SELECT COUNT(*) AS c FROM users WHERE role = 'admin'").fetchone()["c"]
+                    self._db.execute(
+                        "SELECT COUNT(*) AS c FROM users WHERE role = 'admin' AND disabled = 0"
+                    ).fetchone()["c"]
                 )
                 if admins <= 1:
-                    raise ValueError("不能删除最后一个管理员")
+                    raise ValueError("不能删除最后一个管理员（需保留至少一个活跃管理员）")
             self._db.execute("DELETE FROM users WHERE id = ?", (user_id,))
             self._db.commit()
         return True
+
+    def set_disabled(self, user_id: str, disabled: bool) -> dict:
+        with self._lock:
+            row = self._db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if row is None:
+                raise ValueError("用户不存在")
+            if disabled and row["role"] == "admin":
+                admins = int(
+                    self._db.execute(
+                        "SELECT COUNT(*) AS c FROM users WHERE role = 'admin' AND disabled = 0"
+                    ).fetchone()["c"]
+                )
+                if admins <= 1:
+                    raise ValueError("不能禁用最后一个管理员")
+            self._db.execute(
+                "UPDATE users SET disabled = ? WHERE id = ?", (1 if disabled else 0, user_id)
+            )
+            if disabled:
+                self._db.execute(
+                    "UPDATE users SET token_version = token_version + 1 WHERE id = ?", (user_id,)
+                )
+            self._db.commit()
+        updated = self.get_user(user_id)
+        if updated is None:
+            raise RuntimeError("更新禁用状态后读取用户失败")
+        return updated
+
+    def add_audit(
+        self,
+        event: str,
+        *,
+        actor_id: str = "",
+        actor_username: str = "",
+        target_id: str = "",
+        target_username: str = "",
+        ip: str = "",
+        detail: str = "",
+    ) -> int:
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT INTO audit_log(ts, event, actor_id, actor_username, target_id, target_username, ip, detail) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (_now_iso(), event, actor_id, actor_username, target_id, target_username, ip, detail),
+            )
+            self._db.commit()
+            return int(cur.lastrowid or 0)
+
+    def list_audit(self, limit: int = 200) -> list[dict]:
+        capped = max(1, min(int(limit), 1000))
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (capped,)
+            ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "ts": r["ts"],
+                "event": r["event"],
+                "actor_id": r["actor_id"],
+                "actor_username": r["actor_username"],
+                "target_id": r["target_id"],
+                "target_username": r["target_username"],
+                "ip": r["ip"],
+                "detail": r["detail"],
+            }
+            for r in rows
+        ]
 
     def ping(self) -> bool:
         with self._lock:

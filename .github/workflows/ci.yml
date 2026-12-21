@@ -12,6 +12,7 @@ jobs:
       # 测试不调用真实模型，仅用于满足 config.Settings 的必填校验
       DEEPSEEK_API_KEY: ci-dummy-key
       QDRANT_TEST_URL: http://127.0.0.1:6333
+      OCR_REAL_TEST: "1"
     services:
       qdrant:
         image: qdrant/qdrant:v1.20.4

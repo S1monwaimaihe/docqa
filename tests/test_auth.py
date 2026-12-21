@@ -54,7 +54,7 @@ def test_password_hash_and_user_store_lifecycle(tmp_path):
     reopened = UserStore(str(db))
     try:
         assert reopened.authenticate("alice", "password123") is not None
-        assert reopened.schema_version() == 2
+        assert reopened.schema_version() == 3
     finally:
         reopened.close()
 
@@ -387,7 +387,7 @@ def test_user_store_migrates_v1_schema(tmp_path):
     conn.close()
     store = UserStore(str(db_path))
     try:
-        assert store.schema_version() == 2
+        assert store.schema_version() == 3
         user = store.authenticate("legacy", "password123")
         assert user is not None and user["token_version"] == 0
         token = store.issue_token(user)
@@ -417,3 +417,81 @@ def test_admin_delete_user_cascades_documents_and_sessions(secure_client):
     assert c.get("/auth/me", headers=hd).status_code == 401
     assert c.get(f"/sessions/{sess['id']}/messages", headers=hd).status_code == 401
     assert any(u["id"] == admin["id"] for u in app_mod.users.list_users())
+
+
+def test_admin_disable_user_and_audit_log(secure_client):
+    c = secure_client
+    admin_token, admin = _register(c, "root")
+    ha = {"Authorization": f"Bearer {admin_token}"}
+    bob_token, bob = _register(c, "bob")
+    hb = {"Authorization": f"Bearer {bob_token}"}
+    assert c.get("/auth/me", headers=hb).status_code == 200
+
+    r = c.patch(f"/admin/users/{bob['id']}/disabled", json={"disabled": True}, headers=ha)
+    assert r.status_code == 200 and r.json()["disabled"] is True
+    assert c.get("/auth/me", headers=hb).status_code == 401
+    assert c.post("/auth/login", json={"username": "bob", "password": "password123"}).status_code == 401
+    assert c.patch(f"/admin/users/{admin['id']}/disabled", json={"disabled": True}, headers=ha).status_code == 400
+
+    r2 = c.patch(f"/admin/users/{bob['id']}/disabled", json={"disabled": False}, headers=ha)
+    assert r2.status_code == 200 and r2.json()["disabled"] is False
+    login = c.post("/auth/login", json={"username": "bob", "password": "password123"})
+    assert login.status_code == 200
+    hb2 = {"Authorization": f"Bearer {login.json()['token']}"}
+
+    audit = c.get("/admin/audit", headers=ha)
+    assert audit.status_code == 200
+    events = [item["event"] for item in audit.json()["items"]]
+    assert "register" in events and "admin_set_disabled" in events
+    assert c.get("/admin/audit", headers=hb2).status_code == 403
+
+
+def test_audit_records_login_password_and_admin_actions(secure_client):
+    c = secure_client
+    admin_token, admin = _register(c, "root")
+    ha = {"Authorization": f"Bearer {admin_token}"}
+    c.post("/auth/logout", headers=ha)
+    c.post("/auth/login", json={"username": "root", "password": "wrong-pass"})
+    login = c.post("/auth/login", json={"username": "root", "password": "password123"})
+    assert login.status_code == 200
+    new_token = login.json()["token"]
+    hnew = {"Authorization": f"Bearer {new_token}"}
+    changed = c.post(
+        "/auth/password",
+        json={"old_password": "password123", "new_password": "password456"},
+        headers=hnew,
+    )
+    assert changed.status_code == 200
+    h2 = {"Authorization": f"Bearer {changed.json()['token']}"}
+    created = c.post(
+        "/admin/users",
+        json={"username": "audituser", "password": "password123", "role": "user"},
+        headers=h2,
+    )
+    assert created.status_code == 201
+    target = created.json()
+    reset = c.post(f"/admin/users/{target['id']}/reset-password", json={}, headers=h2)
+    assert reset.status_code == 200
+    assert c.delete(f"/admin/users/{target['id']}", headers=h2).status_code == 204
+    events = [item["event"] for item in app_mod.users.list_audit(500)]
+    for expected in (
+        "register", "logout", "login_failed", "login_success", "password_changed",
+        "admin_create_user", "admin_reset_password", "admin_delete_user",
+    ):
+        assert expected in events
+
+
+def test_csrf_protection_blocks_cross_origin_cookie_writes(secure_client):
+    c = secure_client
+    token, _ = _register(c, "csrfuser")
+    assert c.post("/sessions").status_code == 201
+    assert c.post("/sessions", headers={"Origin": "http://evil.example"}).status_code == 403
+    assert c.post("/sessions", headers={"Origin": "http://testserver"}).status_code == 201
+    assert c.post("/sessions", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    # Bearer 请求不受 Cookie CSRF 限制
+    r = c.post(
+        "/sessions",
+        headers={"Authorization": f"Bearer {token}", "Origin": "http://evil.example"},
+    )
+    assert r.status_code == 201
+

@@ -64,13 +64,15 @@ def backup_data(
     qdrant_url: str = "http://127.0.0.1:6333",
     collection: str = "docqa_chunks",
     include_qdrant: bool = True,
+    sqlite_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     data = Path(data_dir)
     out = Path(out_dir)
+    sqlite_root = Path(sqlite_dir) if sqlite_dir else data
     out.mkdir(parents=True, exist_ok=True)
     created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     sqlite_files: list[dict[str, Any]] = []
-    for src in sorted(data.glob("*.sqlite")):
+    for src in sorted(sqlite_root.glob("*.sqlite")):
         dst = out / src.name
         _sqlite_backup(src, dst)
         sqlite_files.append({"name": src.name, "size": dst.stat().st_size, "sha256": _sha256(dst)})
@@ -146,6 +148,7 @@ def main() -> None:
     parser.add_argument("--qdrant-url", default="http://127.0.0.1:6333")
     parser.add_argument("--collection", default="docqa_chunks")
     parser.add_argument("--skip-qdrant", action="store_true")
+    parser.add_argument("--sqlite-dir", default=None, help="SQLite 文件所在目录（默认与 --data-dir 相同）")
     parser.add_argument("--keep", type=int, default=7, help="仅保留最近 N 份备份（按 manifest.created_at；0 表示不清理）")
     args = parser.parse_args()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -156,6 +159,7 @@ def main() -> None:
         qdrant_url=args.qdrant_url,
         collection=args.collection,
         include_qdrant=not args.skip_qdrant,
+        sqlite_dir=args.sqlite_dir,
     )
     removed: list[str] = []
     if args.keep > 0:

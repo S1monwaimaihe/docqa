@@ -35,5 +35,17 @@ class Settings(BaseSettings):
     use_query_rewrite: bool = True
     use_reranker: bool = False
 
+    # 上传/解析防护
+    max_upload_bytes: int = 50 * 1024 * 1024
+    max_pdf_pages: int = 600
+    max_ingest_seconds: float = 300.0
+    max_pending_uploads: int = 2
+    upload_wait_timeout_seconds: float = 30.0
+
+    # 回答引用校验失败时自动重答一次（非流式 /ask；流式仅记录告警）
+    grounding_retry: bool = True
+    # Cookie 认证的写请求校验 Origin / Sec-Fetch-Site，防 CSRF
+    csrf_protection: bool = True
+
 
 settings = Settings()  # type: ignore[call-arg]

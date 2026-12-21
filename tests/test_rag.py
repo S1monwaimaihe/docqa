@@ -347,3 +347,30 @@ def test_quoted_phrase_returns_exact_entry():
     got = r.search("哪张地图的 CT-001 是「黑豹 重铁板-311」？")
     assert got[0]["page"] == 7
     assert got[0]["entry_code"] == "CT-001"
+
+
+def test_toc_intent_boosts_toc_page():
+    hits = [
+        make_hit("cover", 1, "BOSHGG / CS2 TACTICAL LIBRARY\nAnubis 职业战队战术本", 1.0, kind="cover"),
+        make_hit("toc2", 2, "战术目录 点击条目跳转 名称沿用来源 编号为本册索引", 0.5, kind="toc"),
+        make_hit("toc3", 3, "战术目录 CT-040 B坡双架偷B门 63", 0.48, kind="toc"),
+    ]
+    r = make_retriever(hits, top_k=2)
+    got = r.search("战术目录页关于命名和编号的说明是什么？")
+    assert got[0]["page"] in (2, 3)
+
+
+def test_document_code_pair_boost_prefers_matching_document():
+    hits = [
+        make_hit("m-t72", 195, "T-072 静音接触 & A点 小蜜蜂", 1.0, kind="entry", doc_id="8b81f6e523",
+                 filename="mirage-T&CT-20261218.pdf", codes=["T-072"], entry_code="T-072"),
+        make_hit("a-t72", 184, "T-072 静音接触 / A区 EF", 0.98, kind="entry", doc_id="anubis",
+                 filename="anubis-CT&T-20261216.pdf", codes=["T-072"], entry_code="T-072"),
+        make_hit("a-c13", 24, "CT-013 第一时间清点", 0.97, kind="entry", doc_id="anubis",
+                 filename="anubis-CT&T-20261216.pdf", codes=["CT-013"], entry_code="CT-013"),
+        make_hit("m-c13", 22, "CT-013 第二时间反清", 0.96, kind="entry", doc_id="8b81f6e523",
+                 filename="mirage-T&CT-20261218.pdf", codes=["CT-013"], entry_code="CT-013"),
+    ]
+    r = make_retriever(hits, top_k=4)
+    got = r.search("anubis 的 T-072 和 Mirage 的 CT-013 分别是什么战术？")
+    assert [h["page"] for h in got[:2]] == [184, 22]

@@ -288,6 +288,10 @@ def test_admin_users_and_change_password_ui(page):
     expect(row).to_be_visible()
     row.get_by_role("button", name="重置密码").click()
     expect(page.locator(".admin-note")).to_contain_text("已重置 uiuser 的密码为：")
+    row.get_by_role("button", name="禁用").click()
+    expect(page.locator(".admin-row", has_text="uiuser")).to_contain_text("已禁用")
+    page.locator(".admin-row", has_text="uiuser").get_by_role("button", name="启用").click()
+    expect(page.locator(".admin-row", has_text="uiuser")).not_to_contain_text("已禁用")
     page.keyboard.press("Escape")
     expect(page.locator("#modal")).to_be_hidden()
 

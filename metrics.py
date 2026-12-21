@@ -239,6 +239,9 @@ class Metrics:
         entries: int = 0,
         input_price_per_1m: float = 0.0,
         output_price_per_1m: float = 0.0,
+        storage_ready: float = 1.0,
+        disk_free_bytes: int | None = None,
+        disk_total_bytes: int | None = None,
     ) -> str:
         with self._lock:
             snap = self._merged_snapshot_locked()
@@ -335,8 +338,36 @@ class Metrics:
                 "# HELP docqa_uptime_seconds 进程运行秒数",
                 "# TYPE docqa_uptime_seconds gauge",
                 f"docqa_uptime_seconds {max(0.0, time.time() - self._started):.1f}",
+                "# HELP docqa_storage_ready 存储（Qdrant + SQLite）就绪状态（1 就绪 / 0 异常）",
+                "# TYPE docqa_storage_ready gauge",
+                f"docqa_storage_ready {1.0 if storage_ready else 0.0}",
+                "# HELP docqa_storage_disk_free_bytes 存储所在磁盘可用字节数",
+                "# TYPE docqa_storage_disk_free_bytes gauge",
             ]
         )
+        if disk_free_bytes is not None:
+            lines.append(f"docqa_storage_disk_free_bytes {max(0, int(disk_free_bytes))}")
+        else:
+            lines.append("docqa_storage_disk_free_bytes 0")
+        lines.extend(
+            [
+                "# HELP docqa_storage_disk_total_bytes 存储所在磁盘总字节数",
+                "# TYPE docqa_storage_disk_total_bytes gauge",
+            ]
+        )
+        if disk_total_bytes is not None:
+            lines.append(f"docqa_storage_disk_total_bytes {max(0, int(disk_total_bytes))}")
+        else:
+            lines.append("docqa_storage_disk_total_bytes 0")
+        if disk_free_bytes is not None and disk_total_bytes:
+            ratio = max(0.0, min(1.0, disk_free_bytes / disk_total_bytes))
+            lines.extend(
+                [
+                    "# HELP docqa_storage_disk_free_ratio 存储磁盘可用空间占比（0-1）",
+                    "# TYPE docqa_storage_disk_free_ratio gauge",
+                    f"docqa_storage_disk_free_ratio {ratio:.6f}",
+                ]
+            )
         return "\n".join(lines) + "\n"
 
 

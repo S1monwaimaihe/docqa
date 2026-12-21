@@ -389,3 +389,20 @@ def test_aggregate_summary_multiturn_rewrite_counts_and_tags():
     assert summary["by_tag"]["nuke"]["items"] == 2
     assert summary["by_tag"]["chain"]["passed"] == 1
     assert summary["grounding_pass_items"] == 2
+
+
+def test_retrieval_relevance_require_docs_matches_doc_id():
+    import eval as eval_mod
+
+    it = {
+        "id": "x",
+        "doc_id": None,
+        "pages": [7, 22],
+        "require_docs": ["anubis", "8b81f6e523"],
+    }
+    hits = [
+        {"doc_id": "anubis", "filename": "anubis.pdf", "page": 7, "pages": [7]},
+        {"doc_id": "8b81f6e523", "filename": "mirage.pdf", "page": 22, "pages": [22]},
+    ]
+    rel, doc_hit, entry_hit = eval_mod._retrieval_relevance(it, hits)
+    assert rel == [1, 1] and doc_hit is True and entry_hit is True

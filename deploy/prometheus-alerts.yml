@@ -1,0 +1,86 @@
+groups:
+  - name: docqa
+    rules:
+      - alert: DocqaDown
+        expr: up{job="docqa"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "docqa 抓取目标不可达"
+          description: "Prometheus 连续 2 分钟无法抓取 /metrics（服务崩溃、网络或鉴权问题）。"
+
+      - alert: DocqaStorageNotReady
+        expr: docqa_storage_ready == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "docqa 存储未就绪（Qdrant 或 SQLite 异常）"
+          description: "/metrics 探测到 Qdrant/SQLite ping 失败，请检查 docqa-qdrant 与注册表磁盘卷。"
+
+      - alert: DocqaRequests5xxHigh
+        expr: |
+          sum(rate(docqa_requests_total{status=~"5.."}[5m]))
+            /
+          clamp_min(sum(rate(docqa_requests_total[5m])), 1e-9) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "docqa HTTP 5xx 比例超过 5%"
+          description: "最近 5 分钟 5xx 请求占比超过 5%，检查 /ask、上传解析或 LLM 上游。"
+
+      - alert: DocqaLlmErrorRateHigh
+        expr: |
+          sum(rate(docqa_llm_requests_total{status="error"}[5m]))
+            /
+          clamp_min(sum(rate(docqa_llm_requests_total[5m])), 1e-9) > 0.2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "docqa LLM 调用失败率超过 20%"
+          description: "检查 DeepSeek 上游/网络/API Key 与 DEEPSEEK_MODEL 配置。"
+
+      - alert: DocqaLlmCostSpike
+        expr: increase(docqa_llm_estimated_cost_usd_total[1h]) > 5
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "docqa 估算 LLM 成本近 1 小时超过 5 USD"
+          description: "按阈值按业务调整；需在 .env 配置 LLM_PRICE_INPUT_PER_1M / LLM_PRICE_OUTPUT_PER_1M。"
+
+      - alert: DocqaWatcherErrors
+        expr: increase(docqa_watcher_errors_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "上传目录自动入库出现失败"
+          description: "检查 data/uploads 中损坏/加密/超限 PDF 与 watcher 日志。"
+
+      - alert: DocqaSlowRequests
+        expr: increase(docqa_slow_requests_total[15m]) > 20
+        labels:
+          severity: warning
+        annotations:
+          summary: "docqa 15 分钟内慢请求（≥2s）超过 20 次"
+          description: "检查检索延迟、PostgreSQL/Qdrant 资源或上传解析阻塞。"
+
+      - alert: DocqaImageFailures
+        expr: increase(docqa_image_failures_total[15m]) > 5
+        labels:
+          severity: info
+        annotations:
+          summary: "docqa 图片提取失败次数增多"
+          description: "检查源 PDF 是否缺失或图片裁剪/缓存卷异常。"
+
+      - alert: DocqaDiskSpaceLow
+        expr: docqa_storage_disk_free_ratio > 0 and docqa_storage_disk_free_ratio < 0.1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "docqa 磁盘可用空间低于 10%"
+          description: "清理旧备份（backup.py --keep N）、images 缓存（prune_images.py）或扩容磁盘。"

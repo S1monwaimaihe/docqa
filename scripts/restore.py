@@ -61,9 +61,11 @@ def restore_data(
     include_qdrant: bool = True,
     recreate_qdrant: bool = False,
     clean_uploads: bool = False,
+    sqlite_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     backup = Path(backup_dir)
     data = Path(data_dir)
+    sqlite_root = Path(sqlite_dir) if sqlite_dir else data
     manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
     data.mkdir(parents=True, exist_ok=True)
     restored_sqlite: list[str] = []
@@ -71,7 +73,7 @@ def restore_data(
         src = backup / item["name"]
         if not src.is_file():
             raise FileNotFoundError(f"备份缺少 SQLite 文件: {src}")
-        _sqlite_restore(src, data / item["name"])
+        _sqlite_restore(src, sqlite_root / item["name"])
         restored_sqlite.append(item["name"])
     restored_uploads = 0
     uploads_dst = data / "uploads"
@@ -120,6 +122,7 @@ def main() -> None:
     parser.add_argument("--skip-qdrant", action="store_true")
     parser.add_argument("--recreate-qdrant", action="store_true", help="上传前删除同名 Qdrant 集合")
     parser.add_argument("--clean-uploads", action="store_true", help="恢复前清空 data/uploads")
+    parser.add_argument("--sqlite-dir", default=None, help="SQLite 恢复目标目录（默认与 --data-dir 相同）")
     args = parser.parse_args()
     print("提示：恢复前请先停止 docqa 应用容器（Qdrant 保持运行）。", flush=True)
     result = restore_data(
@@ -130,6 +133,7 @@ def main() -> None:
         include_qdrant=not args.skip_qdrant,
         recreate_qdrant=args.recreate_qdrant,
         clean_uploads=args.clean_uploads,
+        sqlite_dir=args.sqlite_dir,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

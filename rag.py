@@ -27,6 +27,12 @@ CATALOG_HINTS = (
 # 明确询问书名/封面/地图时，额外提升 cover 页排名（避免封面被长条目挤出 top-k）
 COVER_HINTS = ("标题", "这本", "战术库", "封面", "哪张地图", "什么地图")
 COVER_BOOST = 0.05
+# 明确询问目录/命名/编号说明时提升 toc 页，避免封面或长条目挤占
+TOC_HINTS = ("目录", "命名", "编号说明", "编号规则", "索引说明")
+TOC_BOOST = 0.05
+# 问题中「文档别名 + 编号」（如 anubis 的 T-072）精确配对时加权
+PAIR_BOOST = 0.3
+PAIR_RE = re.compile(r"(?P<alias>[a-z0-9][a-z0-9_.-]{2,})[^a-z0-9]{0,6}(?P<code>(?:CT|T)-\d{3})", re.I)
 # 问题中带引号的精确短语命中时加权（跨文档按战术名/别名查找）
 QUOTE_BOOST = 0.5
 QUOTE_RE = re.compile(r"[「『“\"]([^」』”\"]{2,40})[」』”\"]")
@@ -218,18 +224,27 @@ class Retriever:
             allowed_ids = set(owner_doc_ids) if owner_doc_ids is not None else {d["id"] for d in all_docs}
             q_lower = question.lower()
             mentioned: set[str] = set()
+            alias_to_doc: dict[str, str] = {}
             for doc in all_docs:
                 did = str(doc.get("id", ""))
                 if did not in allowed_ids:
                     continue
                 for alias in document_aliases(str(doc.get("filename", "")), did):
+                    alias_to_doc[alias.lower()] = did
                     if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", q_lower):
                         mentioned.add(did)
-                        break
             if mentioned:
                 restrict_ids = sorted(mentioned)
             elif owner_doc_ids is not None:
                 restrict_ids = owner_doc_ids
+        else:
+            alias_to_doc = {}
+        doc_code_pairs: set[tuple[str, str]] = set()
+        if alias_to_doc:
+            for m in PAIR_RE.finditer(question):
+                pair_doc = alias_to_doc.get(m.group("alias").lower())
+                if pair_doc:
+                    doc_code_pairs.add((pair_doc, m.group("code").upper()))
         qv = self.model.encode([question], normalize_embeddings=True)[0]
         ids = set(ID_RE.findall(question.upper()))
         allow_catalog = any(h in question for h in CATALOG_HINTS)
@@ -367,6 +382,40 @@ class Retriever:
             for cid in cover_ids:
                 dense_scores.setdefault(cid, 0.0)
                 fused[cid] = fused.get(cid, 0.0) + COVER_BOOST
+        if any(h in question for h in TOC_HINTS):
+            toc_ids = {
+                c["id"]
+                for c in self.chunks
+                if c.get("kind") == "toc" and (not doc_id or c.get("doc_id") == doc_id)
+            }
+            for cid in toc_ids:
+                dense_scores.setdefault(cid, 0.0)
+                fused[cid] = fused.get(cid, 0.0) + TOC_BOOST
+        if doc_code_pairs:
+            restrict_set2 = set(restrict_ids) if restrict_ids is not None else None
+            for chunk in self.chunks:
+                did_chunk = str(chunk.get("doc_id", ""))
+                if doc_id and did_chunk != doc_id:
+                    continue
+                if not doc_id and restrict_set2 is not None and did_chunk not in restrict_set2:
+                    continue
+                if owner_id and chunk.get("owner_id") != owner_id:
+                    continue
+                kind = chunk.get("kind", "detail")
+                if include_kinds and kind not in include_kinds:
+                    continue
+                if exclude_kinds and kind in exclude_kinds:
+                    continue
+                if covered_page_chunk(chunk):
+                    continue
+                cand_codes = {str(c).upper() for c in (chunk.get("codes") or [])}
+                ec = str(chunk.get("entry_code") or "").upper()
+                if ec:
+                    cand_codes.add(ec)
+                if any((did_chunk, code) in doc_code_pairs for code in cand_codes):
+                    cid = chunk["id"]
+                    dense_scores.setdefault(cid, 0.0)
+                    fused[cid] = fused.get(cid, 0.0) + PAIR_BOOST
         quote_phrases = [_compact(m.group(1)) for m in QUOTE_RE.finditer(question)]
         quote_phrases = [p for p in quote_phrases if len(p) >= 2]
         if quote_phrases:

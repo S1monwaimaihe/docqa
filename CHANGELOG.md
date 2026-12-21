@@ -1,3 +1,62 @@
+# 变更说明：P0 生产加固与 P1 效果/体验优化（v0.3.1）
+
+- 变更日期：2026-12-21
+- 变更范围：`docqa` 单仓库（FastAPI + Qdrant + SQLite + 单页前端 + 部署脚本），不新增第三方运行依赖
+- 验证结论：`ruff` 与 `mypy`（26 个文件）通过；`OCR_REAL_TEST=1 QDRANT_TEST_URL=... pytest` **171 passed**，覆盖率 **87.09%**；Playwright E2E **9 passed**；单轮评估 **155 题：134/134 正例 + 21/21 负例**（errors 0、flaky 0）；多轮评估 **34 题 `--repeat 3`：34/34**；离线检索 **134 正例 hit@1/2/4/8 = 1.0、MRR 1.0、nDCG@4 0.9986、doc/entry hit 1.0**；Docker 镜像 `docqa:0.3.1` 重建并 healthy，`/ready` 200，SQLite 自动迁移至 `user_store` v3 并创建 `audit_log`。
+
+---
+
+## P0 · 生产、安全与运维加固
+
+### 1. 生产部署（命名卷 + HTTPS + SQLite 迁移）
+- 新增 `deploy/docker-compose.prod.yml`：`docqa_prod_sqlite` 命名卷保存 `registry.sqlite/metrics.sqlite/.auth_secret`（`DOCQA_REGISTRY=/app/data/sqlite/registry.sqlite`、`METRICS_DB=/app/data/sqlite/metrics.sqlite`）；uploads/images/backups/models 独立命名卷；Qdrant 复用 `docqa_qdrant-data` 卷；仅 `127.0.0.1:8000` 暴露给同机反代；强制 `AUTH_COOKIE_SECURE=1` 与显式 `AUTH_SECRET`。
+- 新增 `deploy/Caddyfile.example`（HTTPS 自动证书 + 安全响应头 + 仅反代回环端口）。
+- 新增 `scripts/migrate_to_named_volume.py`：默认 dry-run，`--apply` 创建卷并通过临时容器复制 `registry.sqlite`/`metrics.sqlite`/`.auth_secret`（及 uploads/images）并 `chown 1000:1000`，不删除源文件。
+- `scripts/backup.py` / `scripts/restore.py` 增加 `--sqlite-dir`，适配 SQLite 与 uploads 分卷的生产布局；README 补充生产启动、备份、恢复与迁移命令。
+
+### 2. 真实 OCR 回归
+- `tests/test_ocr.py` 扩展真实引擎测试：系统字体渲染 `CT-001 TACTICAL 9000` 图像 → RapidOCR 识别；构造无文本纯图片 PDF → `ingest.parse_pdf` 真实 OCR 入库解析；无系统字体时安全 skip。
+- CI（`.github/workflows/ci.yml`）设置 `OCR_REAL_TEST=1` 运行真实 OCR 回归；本地 `OCR_REAL_TEST=1` 通过（5 passed）。
+
+### 3. 上传资源与解析防护
+- `config.Settings` 新增：`max_upload_bytes=50MB`、`max_pdf_pages=600`、`max_ingest_seconds=300`、`max_pending_uploads=2`、`upload_wait_timeout_seconds=30`（同步 `.env.example`）。
+- `ingest.parse_pdf` 校验页数上限，在页间及 OCR 后检查解析超时（`TimeoutError`）。
+- 新增 `ingest_gate.py`（`IngestGate`/`IngestBusyError`）：限制入库并发 1、等待队列 2、等待超时 30s；上传接口超页数/解析失败 400、超时 408、队列繁忙 429 + `Retry-After`。
+
+### 4. 审计日志、存储指标与告警
+- `UserStore` schema v2 → **v3**：`users` 增加 `disabled`；新增 `audit_log` 表（ts/event/actor/target/ip/detail）。
+- 审计事件：`register`、`login_success`、`login_failed`、`login_locked`、`logout`、`password_changed`、`admin_create_user`、`admin_set_role`、`admin_set_disabled`、`admin_reset_password`、`admin_delete_user`、`document_upload`、`document_delete`；同时输出 `AUDIT {...}` 结构化日志。新增管理员 `GET /admin/audit?limit=200`。
+- `/metrics` 新增 `docqa_storage_ready`、`docqa_storage_disk_free_bytes`、`docqa_storage_disk_total_bytes`、`docqa_storage_disk_free_ratio`（`/metrics` 探测 Qdrant/SQLite ping 与磁盘使用率）。
+- 新增 `deploy/prometheus-alerts.yml`：`DocqaDown`、`DocqaStorageNotReady`、5xx 比例、LLM 错误率、LLM 成本突增、watcher 错误、慢请求、图片失败、磁盘可用率 <10%。
+
+## P1 · RAG、引用质量与体验优化
+
+### 5. 检索增强（134 正例离线指标全命中）
+- 新增目录意图加权（`TOC_HINTS`：目录/命名/编号规则/索引说明 → `toc` 页 +0.05），修复 q16 目录说明题。
+- 新增「文档别名 + 编号」配对加权（`PAIR_RE` +0.3，如 `anubis 的 T-072`、`Mirage 的 CT-013`），修复 x02 跨文档同名编号串位。
+- 修复 `require_docs` 的 `doc_hit` 统计按 `doc_id` 匹配（此前只比对文件名）；离线检索从 `hit@1 0.9848 / MRR 0.9924 / doc_hit 0.9621` 提升至 **`hit@1 1.0 / MRR 1.0 / nDCG@4 0.9986 / doc_hit 1.0 / entry_hit 1.0`**。
+
+### 6. 引用校验重答/回退与评估集扩充
+- 抽取共享模块 `citations.py`（引用页/范围解析、复合 `[file.pdf 第13页；other.pdf 第22页]` 解析、页边界与 grounding 检查），`eval.py` 与 `app.py` 复用。
+- `/ask`：答案引用无法在检索来源溯源时自动重答一次（附“只使用上方来源、按 [文件名 第X页] 标注”提示），仍失败时选取问题更少的结果；`/ask/stream`：流结束时检测并发送 `event: warning`，前端展示“引用校验提示”黄色提示条（`GROUNDING_RETRY=0` 可关闭）。
+- 新增对抗/注入题 `sec01–sec05`（系统提示词套取、删除指令、伪造引用、HACKED 注入仍正确回答、无关 FPS 数据）；`eval_set.json` 150 → **155 题**（134 正例 + 21 负例）。
+- `eval_multiturn.json` 29 → **34 题**：新增 5 条长历史（4 轮历史/8 条消息）链式、纠正、主题切换与注入负例；改写 Prompt 增加“用户纠正对象/编号时以纠正后为准，不附加旧属性”约束，修复纠正题 flaky。
+
+### 7. 账号、前端与 CSRF
+- 管理员新增 `PATCH /admin/users/{id}/disabled` 禁用/启用账号（禁用即时吊销令牌并拒绝登录，保护自己/最后活跃管理员）；`set_role`/`delete_user` 保护最后活跃管理员；管理员 UI 增加禁用/启用按钮与禁用状态展示。
+- Cookie 认证的写请求启用 CSRF 校验：`Origin` 需匹配 `Host`（或反代 `X-Forwarded-Host`）、`Sec-Fetch-Site` 仅允许 `same-origin/none`；Bearer 不受限（`CSRF_PROTECTION=0` 可关闭）。
+- 顶栏“账号设置”弹层展示当前账号/角色并修改密码；前端账号管理支持禁用/启用；保留 401 自动回登录页与移动端布局。
+
+## 验证与发布
+- 单轮 155 题：`134/134 + 21/21`，平均延迟 2.20s（p50 1.80 / p95 4.60 / max 10.58），tokens prompt 637 / completion 346，`images_checked 170 / image_issues 0`，`grounding 155/155`，`avg_page_precision 1.0`。
+- 多轮 34 题 repeat 3：`34/34`（`pass_rate_avg 1.0`、flaky 0、errors 0、`rewritten_changed 34`），平均延迟 2.86s（p50 2.71 / p95 4.39 / max 4.70），tokens 882/412，`images_checked 28 / image_issues 0`。
+- 离线检索 134 正例：`page_hit@1/2/4/8 = 1.0`、`MRR 1.0`、`nDCG@4 0.9986`、`doc_hit_rate 1.0`、`entry_hit_rate 1.0`，`by_tag` p0 67/67、injection 5/5、cross 3/3 等；检索报告 `data/retrieval_report.json`。
+- 测试：`pytest` 171 passed（含 Qdrant 集成与真实 OCR，覆盖率 87.09%）；E2E 9 passed（含账号设置、管理员禁用/启用、CSRF 同源、401 会话过期）；ruff/mypy 通过。
+- 版本升级至 **0.3.1**（`pyproject.toml`/`uv.lock`/`docker-compose.yml`/`deploy/docker-compose.prod.yml`/迁移脚本默认镜像）；本地构建 `docqa:0.3.1` 并启动容器健康检查通过。
+- 生产 compose 校验：`docker compose -f deploy/docker-compose.prod.yml --env-file .env config` 通过。
+
+---
+
 # 变更说明：150 题严格评估 / 多轮评估扩展 / 认证安全补全 / 存储运维 / RAG A/B
 
 - 变更日期：2026-12-19

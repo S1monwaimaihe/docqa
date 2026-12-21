@@ -134,6 +134,7 @@
   .topbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
   .user-bar { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #6b7280; flex-wrap: wrap; justify-content: flex-end; }
   #admin-users-btn[hidden] { display: none; }
+  .validation-warning { color: #b45309; background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; padding: 6px 9px; font-size: 12px; margin-top: 6px; }
   .auth-screen { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
   .auth-screen.hidden { display: none; }
   .auth-card { width: min(380px, 100%); background: #fff; border: 1px solid #e5e7eb; border-radius: 14px; padding: 22px 22px 18px; box-shadow: 0 10px 30px rgba(0,0,0,.06); }
@@ -1288,6 +1289,11 @@ async function runAsk(question, appendUser = true) {
         scrollBottom();
       } else if (event === "error") {
         throw new Error(JSON.parse(raw).detail || "服务端错误");
+      } else if (event === "warning") {
+        const info = JSON.parse(raw);
+        if (!assistant.bubble.querySelector(".validation-warning")) {
+          assistant.bubble.appendChild(el("div", "validation-warning", info.detail || "引用校验提示"));
+        }
       } else if (event === "done") {
         statusEl.textContent = "完成";
         renderAnswerImages(assistant, assistant.sources);
@@ -1436,9 +1442,14 @@ logoutBtn.addEventListener("click", async () => {
 
 function openPasswordModal() {
   imageGallery = null;
-  modalTitle.textContent = "修改密码";
+  modalTitle.textContent = "账号设置 · 修改密码";
   modalBody.innerHTML = "";
   modalReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  if (currentUser) {
+    modalBody.appendChild(
+      el("p", "dialog-message", "当前账号：" + currentUser.username + "（" + (currentUser.role === "admin" ? "管理员" : "普通用户") + "）")
+    );
+  }
   const form = el("form", "admin-form");
   form.style.flexDirection = "column";
   form.style.alignItems = "stretch";
@@ -1529,12 +1540,26 @@ async function openAdminModal() {
     list.innerHTML = "";
     for (const u of users) {
       const row = el("div", "admin-row");
-      const info = el("div", "", u.username + " · " + (u.role === "admin" ? "管理员" : "普通用户"));
+      const info = el("div", "", u.username + " · " + (u.role === "admin" ? "管理员" : "普通用户") + (u.disabled ? " · 已禁用" : ""));
       row.appendChild(info);
       if (currentUser && u.id === currentUser.id) {
         row.appendChild(el("span", "sub", "当前账号"));
       } else {
         const actions = el("div", "admin-actions");
+        const disBtn = el("button", "ghost-btn", u.disabled ? "启用" : "禁用");
+        disBtn.type = "button";
+        disBtn.addEventListener("click", async () => {
+          try {
+            const resp = await fetch("/admin/users/" + encodeURIComponent(u.id) + "/disabled", {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ disabled: !u.disabled }),
+            });
+            if (!resp.ok) throw new Error(await readError(resp));
+            showNote("");
+            await loadUsers();
+          } catch (ex) { showNote("操作失败：" + (ex.message || "")); }
+        });
         const roleBtn = el("button", "ghost-btn", u.role === "admin" ? "设为普通用户" : "设为管理员");
         roleBtn.type = "button";
         roleBtn.addEventListener("click", async () => {
@@ -1574,7 +1599,7 @@ async function openAdminModal() {
             await loadUsers();
           } catch (ex) { showNote("删除失败：" + (ex.message || "")); }
         });
-        actions.append(roleBtn, resetBtn, delBtn);
+        actions.append(disBtn, roleBtn, resetBtn, delBtn);
         row.appendChild(actions);
       }
       list.appendChild(row);

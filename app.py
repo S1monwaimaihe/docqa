@@ -1,24 +1,28 @@
 import asyncio
 import json
 import logging
+import shutil
 import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import anyio
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from auth import TOKEN_TTL_SECONDS, RateLimiter, UserStore
+from citations import grounding_issues
 from config import settings
 from conversation import ConversationStore
 from entries import entry_schema_current
 from images import backfill_source_paths, get_image_file, page_images, remove_document_images
 from ingest import UPLOAD_DIR, doc_id_from_bytes, ingest_pdf
+from ingest_gate import IngestBusyError, IngestGate
 from llm import LLMError, chat, chat_stream
 from log import setup_logging
 from metrics import metrics
@@ -35,7 +39,12 @@ conversations: ConversationStore | None = None
 users: UserStore | None = None
 upload_watcher: UploadWatcher | None = None
 upload_lock = threading.Lock()
-MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+upload_gate = IngestGate(
+    max_active=1,
+    max_waiting=settings.max_pending_uploads,
+    wait_timeout=settings.upload_wait_timeout_seconds,
+)
+MAX_UPLOAD_BYTES = settings.max_upload_bytes
 COOKIE_NAME = "docqa_token"
 login_limiter = RateLimiter(20, 60)
 register_limiter = RateLimiter(20, 60)
@@ -55,6 +64,7 @@ async def lifespan(app: FastAPI):
     global retriever, conversations, users, upload_watcher
     login_limiter.reset()
     register_limiter.reset()
+    upload_gate.reset()
     metrics.attach_shared(_metrics_db_path())
     retriever = Retriever()
     conversations = ConversationStore()
@@ -104,6 +114,27 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 async def request_context(request, call_next):
     rid = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
     start = time.perf_counter()
+    if settings.csrf_protection and request.method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+        auth = request.headers.get("Authorization", "")
+        if not auth.lower().startswith("bearer "):
+            origin = request.headers.get("origin")
+            host = request.headers.get("host", "")
+            allowed_hosts = {host.lower()} if host else set()
+            forwarded = request.headers.get("x-forwarded-host", "")
+            if forwarded:
+                allowed_hosts.add(forwarded.split(",")[0].strip().lower())
+            blocked = False
+            if origin:
+                try:
+                    blocked = urlsplit(origin).netloc.lower() not in allowed_hosts
+                except ValueError:
+                    blocked = True
+            fetch_site = request.headers.get("sec-fetch-site")
+            if fetch_site and fetch_site not in ("same-origin", "none"):
+                blocked = True
+            if blocked:
+                logger.warning("CSRF 校验拒绝 rid=%s %s %s origin=%s", rid, request.method, request.url.path, origin)
+                return JSONResponse(status_code=403, content={"detail": "跨站请求被拒绝"})
     try:
         response = await call_next(request)
     except Exception:
@@ -147,6 +178,23 @@ class UserOut(BaseModel):
     username: str
     role: str
     created_at: str
+    disabled: bool = False
+
+
+class AuditLogItem(BaseModel):
+    id: int
+    ts: str
+    event: str
+    actor_id: str = ""
+    actor_username: str = ""
+    target_id: str = ""
+    target_username: str = ""
+    ip: str = ""
+    detail: str = ""
+
+
+class AuditLogList(BaseModel):
+    items: list[AuditLogItem]
 
 
 class AuthResponse(BaseModel):
@@ -167,6 +215,10 @@ class AdminUserCreate(BaseModel):
 
 class AdminRoleUpdate(BaseModel):
     role: str = Field(pattern="^(admin|user)$")
+
+
+class AdminDisabledUpdate(BaseModel):
+    disabled: bool
 
 
 class AdminPasswordReset(BaseModel):
@@ -300,6 +352,40 @@ def _client_ip(request: Request) -> str:
     return request.client.host if request.client is not None else "unknown"
 
 
+def _audit(
+    event: str,
+    *,
+    actor: dict | None = None,
+    target: dict | None = None,
+    target_username: str = "",
+    request: Request | None = None,
+    detail: str = "",
+) -> None:
+    """写入用户库审计表并输出结构化日志；审计失败不影响主流程。"""
+    payload = {
+        "event": event,
+        "actor": (actor or {}).get("username", ""),
+        "target": (target or {}).get("username", target_username),
+        "ip": _client_ip(request) if request is not None else "",
+        "detail": detail,
+    }
+    logger.info("AUDIT %s", json.dumps(payload, ensure_ascii=False))
+    if users is None:
+        return
+    try:
+        users.add_audit(
+            event,
+            actor_id=str((actor or {}).get("id", "")),
+            actor_username=str((actor or {}).get("username", "")),
+            target_id=str((target or {}).get("id", "")),
+            target_username=str((target or {}).get("username", target_username)),
+            ip=_client_ip(request) if request is not None else "",
+            detail=detail,
+        )
+    except Exception:
+        logger.warning("写入审计日志失败 event=%s", event, exc_info=True)
+
+
 def _request_token(request: Request) -> str:
     auth = request.headers.get("Authorization", "")
     if auth.lower().startswith("bearer "):
@@ -390,12 +476,40 @@ def ready() -> dict:
     return {"status": "ready", "chunks": pages + entries, "page_chunks": pages, "entries": entries}
 
 
+def _storage_probe() -> tuple[float, int | None, int | None]:
+    ready = 1.0
+    try:
+        store = getattr(retriever, "store", None)
+        if store is None:
+            ready = 0.0
+        else:
+            store.ping()
+        if conversations is not None:
+            conversations.ping()
+        if users is not None:
+            users.ping()
+    except Exception:
+        ready = 0.0
+    free: int | None = None
+    total: int | None = None
+    try:
+        registry = settings.docqa_registry
+        base = Path("data") if registry == ":memory:" else Path(registry).expanduser().parent
+        probe = base if base.exists() else Path(".")
+        usage = shutil.disk_usage(str(probe))
+        free, total = int(usage.free), int(usage.total)
+    except OSError:
+        pass
+    return ready, free, total
+
+
 @app.get("/metrics")
 def get_metrics() -> PlainTextResponse:
     pages, entries = _chunk_counts(retriever)
     store = getattr(retriever, "store", None)
     docs = len(store.list_documents()) if store is not None else 0
     sessions = len(conversations.list_sessions()) if conversations is not None else 0
+    ready, free, total = _storage_probe()
     return PlainTextResponse(
         metrics.render(
             chunks=pages,
@@ -404,6 +518,9 @@ def get_metrics() -> PlainTextResponse:
             sessions=sessions,
             input_price_per_1m=settings.llm_price_input_per_1m,
             output_price_per_1m=settings.llm_price_output_per_1m,
+            storage_ready=ready,
+            disk_free_bytes=free,
+            disk_total_bytes=total,
         ),
         media_type="text/plain; version=0.0.4; charset=utf-8",
     )
@@ -431,6 +548,7 @@ def auth_register(req: AuthRequest, request: Request, response: Response) -> Aut
             logger.info("首个账号 %s 接管无主文档 %d 个", user["username"], claimed)
         if conversations is not None:
             conversations.claim_legacy_sessions(user["id"])
+    _audit("register", actor=user, target=user, request=request, detail="first_admin" if first else "user")
     return _auth_response(response, user)
 
 
@@ -441,6 +559,7 @@ def auth_login(req: AuthRequest, request: Request, response: Response) -> AuthRe
     store = _require_users()
     remaining = store.login_lock_remaining(req.username)
     if remaining > 0:
+        _audit("login_locked", target_username=req.username.strip(), request=request)
         raise HTTPException(
             status_code=429,
             detail=f"登录失败次数过多，请 {remaining} 秒后再试",
@@ -450,12 +569,15 @@ def auth_login(req: AuthRequest, request: Request, response: Response) -> AuthRe
     if user is None:
         remaining = store.login_lock_remaining(req.username)
         if remaining > 0:
+            _audit("login_locked", target_username=req.username.strip(), request=request)
             raise HTTPException(
                 status_code=429,
                 detail=f"登录失败次数过多，请 {remaining} 秒后再试",
                 headers={"Retry-After": str(remaining)},
             )
+        _audit("login_failed", target_username=req.username.strip(), request=request)
         raise HTTPException(status_code=401, detail="用户名或密码错误")
+    _audit("login_success", actor=user, target=user, request=request)
     return _auth_response(response, user)
 
 
@@ -466,6 +588,7 @@ def auth_logout(request: Request, response: Response) -> dict:
         user = users.verify_token(token)
         if user is not None:
             users.revoke_tokens(user["id"])
+            _audit("logout", actor=user, target=user, request=request)
     response.delete_cookie(COOKIE_NAME, path="/")
     return {"ok": True}
 
@@ -478,6 +601,7 @@ def auth_me(user: dict = Depends(_current_user)) -> UserOut:
 @app.post("/auth/password", response_model=AuthResponse)
 def auth_change_password(
     req: PasswordChangeRequest,
+    request: Request,
     response: Response,
     user: dict = Depends(_current_user),
 ) -> AuthResponse:
@@ -486,6 +610,7 @@ def auth_change_password(
     except ValueError as exc:
         message = str(exc)
         raise HTTPException(status_code=400, detail=message) from exc
+    _audit("password_changed", actor=updated, target=updated, request=request)
     return _auth_response(response, updated)
 
 
@@ -496,13 +621,13 @@ def admin_list_users(admin: dict = Depends(_require_admin)) -> AdminUserList:
 
 
 @app.post("/admin/users", status_code=201, response_model=UserOut)
-def admin_create_user(req: AdminUserCreate, admin: dict = Depends(_require_admin)) -> UserOut:
-    del admin
+def admin_create_user(req: AdminUserCreate, request: Request, admin: dict = Depends(_require_admin)) -> UserOut:
     try:
         user, _ = _require_users().register(req.username, req.password, role=req.role)
     except ValueError as exc:
         message = str(exc)
         raise HTTPException(status_code=409 if "已存在" in message else 400, detail=message) from exc
+    _audit("admin_create_user", actor=admin, target=user, request=request, detail=f"role={req.role}")
     return UserOut(**user)
 
 
@@ -510,14 +635,39 @@ def admin_create_user(req: AdminUserCreate, admin: dict = Depends(_require_admin
 def admin_update_role(
     user_id: str,
     req: AdminRoleUpdate,
+    request: Request,
     admin: dict = Depends(_require_admin),
 ) -> UserOut:
-    del admin
     try:
         updated = _require_users().set_role(user_id, req.role)
     except ValueError as exc:
         message = str(exc)
         raise HTTPException(status_code=404 if "不存在" in message else 400, detail=message) from exc
+    _audit("admin_set_role", actor=admin, target=updated, request=request, detail=f"role={req.role}")
+    return UserOut(**updated)
+
+
+@app.patch("/admin/users/{user_id}/disabled", response_model=UserOut)
+def admin_set_disabled(
+    user_id: str,
+    req: AdminDisabledUpdate,
+    request: Request,
+    admin: dict = Depends(_require_admin),
+) -> UserOut:
+    if user_id == admin["id"]:
+        raise HTTPException(status_code=400, detail="不能禁用当前登录账号")
+    try:
+        updated = _require_users().set_disabled(user_id, req.disabled)
+    except ValueError as exc:
+        message = str(exc)
+        raise HTTPException(status_code=404 if "不存在" in message else 400, detail=message) from exc
+    _audit(
+        "admin_set_disabled",
+        actor=admin,
+        target=updated,
+        request=request,
+        detail=f"disabled={req.disabled}",
+    )
     return UserOut(**updated)
 
 
@@ -525,22 +675,34 @@ def admin_update_role(
 def admin_reset_password(
     user_id: str,
     req: AdminPasswordReset,
+    request: Request,
     admin: dict = Depends(_require_admin),
 ) -> AdminPasswordResetOut:
-    del admin
     try:
         updated, password = _require_users().reset_password(user_id, req.new_password)
     except ValueError as exc:
         message = str(exc)
         raise HTTPException(status_code=404 if "用户不存在" in message else 400, detail=message) from exc
+    _audit("admin_reset_password", actor=admin, target=updated, request=request)
     return AdminPasswordResetOut(user=UserOut(**updated), password=password)
 
 
+@app.get("/admin/audit", response_model=AuditLogList)
+def admin_list_audit(
+    limit: int = 200,
+    admin: dict = Depends(_require_admin),
+) -> AuditLogList:
+    del admin
+    items = _require_users().list_audit(limit)
+    return AuditLogList(items=[AuditLogItem(**item) for item in items])
+
+
 @app.delete("/admin/users/{user_id}", status_code=204)
-def admin_delete_user(user_id: str, admin: dict = Depends(_require_admin)) -> Response:
+def admin_delete_user(user_id: str, request: Request, admin: dict = Depends(_require_admin)) -> Response:
     if user_id == admin["id"]:
         raise HTTPException(status_code=400, detail="不能删除当前登录账号")
     store = _require_users()
+    target = store.get_user(user_id)
     try:
         store.delete_user(user_id)
     except ValueError as exc:
@@ -559,6 +721,7 @@ def admin_delete_user(user_id: str, admin: dict = Depends(_require_admin)) -> Re
     if conversations is not None:
         for sess in conversations.list_sessions(owner_id=user_id):
             conversations.delete_session(sess["id"], user_id)
+    _audit("admin_delete_user", actor=admin, target=target, target_username=user_id, request=request)
     return Response(status_code=204)
 
 
@@ -569,7 +732,7 @@ def list_documents(user: dict = Depends(_current_user)) -> DocumentList:
 
 
 @app.post("/documents", status_code=201, response_model=DocumentOut)
-def upload_document(file: UploadFile = File(...), user: dict = Depends(_current_user)) -> DocumentOut:
+def upload_document(request: Request, file: UploadFile = File(...), user: dict = Depends(_current_user)) -> DocumentOut:
     rt = _require_retriever()
     filename = Path(file.filename or "document.pdf").name
     if not filename.lower().endswith(".pdf"):
@@ -577,8 +740,9 @@ def upload_document(file: UploadFile = File(...), user: dict = Depends(_current_
     data = file.file.read()
     if not data:
         raise HTTPException(status_code=400, detail="文件内容为空")
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="文件过大（上限 50MB）")
+    max_bytes = settings.max_upload_bytes
+    if len(data) > max_bytes:
+        raise HTTPException(status_code=413, detail=f"文件过大（上限 {max_bytes // (1024 * 1024)}MB）")
     if b"%PDF-" not in data[:1024]:
         raise HTTPException(status_code=400, detail="不是有效的 PDF 文件")
     owner_id = user["id"]
@@ -588,28 +752,35 @@ def upload_document(file: UploadFile = File(...), user: dict = Depends(_current_
         if hasattr(rt.store, "available_doc_id")
         else base_id
     )
-    with upload_lock:
-        try:
-            doc = ingest_pdf(
-                data,
-                filename,
-                doc_id,
-                rt.store,
-                rt.model,
-                save_file=True,
-                replace=False,
-                owner_id=owner_id,
-            )
-        except DuplicateDocumentError as exc:
-            raise HTTPException(status_code=409, detail=f"文档已存在: {exc.existing_id}") from exc
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"PDF 解析失败: {exc}") from exc
-        rt.refresh()
+    try:
+        with upload_gate.slot():
+            with upload_lock:
+                try:
+                    doc = ingest_pdf(
+                        data,
+                        filename,
+                        doc_id,
+                        rt.store,
+                        rt.model,
+                        save_file=True,
+                        replace=False,
+                        owner_id=owner_id,
+                    )
+                except DuplicateDocumentError as exc:
+                    raise HTTPException(status_code=409, detail=f"文档已存在: {exc.existing_id}") from exc
+                except TimeoutError as exc:
+                    raise HTTPException(status_code=408, detail=str(exc)) from exc
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail=f"PDF 解析失败: {exc}") from exc
+                rt.refresh()
+    except IngestBusyError as exc:
+        raise HTTPException(status_code=429, detail=str(exc), headers={"Retry-After": "5"}) from exc
+    _audit("document_upload", actor=user, target_username=filename, request=request, detail=f"doc_id={doc_id}")
     return DocumentOut(**doc)
 
 
 @app.delete("/documents/{doc_id}", status_code=204)
-def delete_document(doc_id: str, user: dict = Depends(_current_user)) -> Response:
+def delete_document(doc_id: str, request: Request, user: dict = Depends(_current_user)) -> Response:
     rt = _require_retriever()
     with upload_lock:
         if not rt.store.delete_document(doc_id, user["id"]):
@@ -617,6 +788,7 @@ def delete_document(doc_id: str, user: dict = Depends(_current_user)) -> Respons
         (UPLOAD_DIR / f"{doc_id}.pdf").unlink(missing_ok=True)
         remove_document_images(doc_id)
         rt.refresh()
+    _audit("document_delete", actor=user, target_username=doc_id, request=request, detail=f"doc_id={doc_id}")
     return Response(status_code=204)
 
 
@@ -744,14 +916,45 @@ def _prepare_ask(req: AskRequest, user: dict) -> tuple[str, list[dict]]:
     return rewritten, hits
 
 
-@app.post("/ask", response_model=AskResponse)
-def ask(req: AskRequest, user: dict = Depends(_current_user)) -> AskResponse:
-    rewritten, hits = _prepare_ask(req, user)
+def _answer_with_grounding_retry(rewritten: str, hits: list[dict]) -> str:
+    """调用 LLM 生成回答；引用无法溯源时自动重答一次，仍失败则选问题更少的结果。"""
+    prompt = build_prompt(rewritten, hits)
     try:
-        answer = chat(build_prompt(rewritten, hits))
+        answer = chat(prompt)
     except LLMError as exc:
         metrics.record_llm(0, 0, ok=False)
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    if not settings.grounding_retry or not hits:
+        return answer
+    issues = grounding_issues(answer, hits)
+    if not issues:
+        return answer
+    logger.warning("回答引用校验未通过，自动重答一次: %s", issues[:3])
+    retry_prompt = (
+        prompt
+        + "\n\n【引用校验】上一次回答引用了检索来源中不存在的文件名或页码。"
+        "请只使用上方上下文列出的来源，严格按 [文件名.pdf 第X页] 标注引用；没有依据就回答资料中没有提到。"
+    )
+    try:
+        retry = chat(retry_prompt)
+    except LLMError:
+        logger.warning("引用校验重答调用失败，回退首次回答", exc_info=True)
+        return answer
+    if not grounding_issues(retry, hits):
+        logger.info("引用校验重答通过")
+        return retry
+    retry_issues = grounding_issues(retry, hits)
+    if len(retry_issues) < len(issues):
+        logger.info("引用校验重答问题更少，采用重答（%d -> %d）", len(issues), len(retry_issues))
+        return retry
+    logger.warning("引用校验重答仍失败，回退首次回答")
+    return answer
+
+
+@app.post("/ask", response_model=AskResponse)
+def ask(req: AskRequest, user: dict = Depends(_current_user)) -> AskResponse:
+    rewritten, hits = _prepare_ask(req, user)
+    answer = _answer_with_grounding_retry(rewritten, hits)
     sources = [Source(**_source_dict(h)) for h in hits]
     if req.session_id:
         conv = _require_conversations()
@@ -839,12 +1042,18 @@ async def stream_answer_events(
     if await disconnected():
         logger.info("客户端已断开，未保存会话 session_id=%s", req.session_id)
         return
+    final_answer = "".join(parts)
+    if settings.grounding_retry and sources:
+        issues = grounding_issues(final_answer, [s.model_dump() for s in sources])
+        if issues:
+            logger.warning("流式回答引用校验未通过 session_id=%s: %s", req.session_id, issues[:3])
+            yield f"event: warning\ndata: {json.dumps({'detail': '引用校验提示：部分引用未在检索来源中找到，请核对来源标注。', 'issues': issues[:5]}, ensure_ascii=False)}\n\n"
     if req.session_id and conversations is not None:
         try:
             conversations.add_turn(
                 req.session_id,
                 req.question,
-                "".join(parts),
+                final_answer,
                 rewritten_query=rewritten,
                 doc_id=req.doc_id,
                 sources=[s.model_dump() for s in sources],
