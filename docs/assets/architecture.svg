@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="640" viewBox="0 0 1100 640" role="img" aria-label="docqa 系统架构图">
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L0,6 L9,3 z" fill="#475569"/>
+    </marker>
+    <style>
+      .bg { fill: #f8fafc; }
+      .box { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; rx: 12; }
+      .box-accent { fill: #eff6ff; stroke: #93c5fd; stroke-width: 1.5; rx: 12; }
+      .box-ops { fill: #f0fdf4; stroke: #86efac; stroke-width: 1.5; rx: 12; }
+      .box-llm { fill: #fef3c7; stroke: #fcd34d; stroke-width: 1.5; rx: 12; }
+      .title { font: 700 16px "Segoe UI", "Microsoft YaHei", sans-serif; fill: #0f172a; }
+      .sub { font: 12px "Segoe UI", "Microsoft YaHei", sans-serif; fill: #475569; }
+      .label { font: 600 12px "Segoe UI", "Microsoft YaHei", sans-serif; fill: #1e293b; }
+      .small { font: 11px "Segoe UI", "Microsoft YaHei", sans-serif; fill: #64748b; }
+      .arrow { stroke: #475569; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+      .dash { stroke: #94a3b8; stroke-width: 1.3; stroke-dasharray: 5 4; fill: none; marker-end: url(#arrow); }
+    </style>
+  </defs>
+  <rect class="bg" x="0" y="0" width="1100" height="640"/>
+  <text class="title" x="32" y="38">docqa · 多用户可验证 RAG 文档问答系统架构</text>
+  <text class="sub" x="32" y="58">FastAPI + Qdrant + SQLite · 混合检索 · 引用可溯源 · 多 worker · 生产可运维</text>
+
+  <!-- Frontend -->
+  <rect class="box-accent" x="32" y="90" width="230" height="130"/>
+  <text class="label" x="50" y="118">单页前端 static/index.html</text>
+  <text class="small" x="50" y="140">登录 / 上传 / 批量任务 / 拖拽</text>
+  <text class="small" x="50" y="160">SSE 流式回答 · 引用高亮弹层</text>
+  <text class="small" x="50" y="180">相关图片图库 · 反馈 / 分享 / 导出</text>
+  <text class="small" x="50" y="200">账号安全 / 文档管理 / 管理后台</text>
+
+  <!-- API -->
+  <rect class="box" x="330" y="90" width="300" height="130"/>
+  <text class="label" x="348" y="118">FastAPI 应用层 app.py</text>
+  <text class="small" x="348" y="140">Bearer / HttpOnly Cookie · CSRF 校验</text>
+  <text class="small" x="348" y="160">TOTP 2FA · API Token Scope · 审计日志</text>
+  <text class="small" x="348" y="180">SQLite 共享限流 · 上传防护 408/413/429</text>
+  <text class="small" x="348" y="200">文档 / 会话 / 反馈 / 共享 / 导出</text>
+
+  <!-- RAG pipeline -->
+  <rect class="box-accent" x="700" y="90" width="368" height="130"/>
+  <text class="label" x="718" y="118">RAG 检索与生成流程</text>
+  <text class="small" x="718" y="140">追问改写 → 混合召回（向量 + BM25/稀疏）</text>
+  <text class="small" x="718" y="160">RRF 融合 → 目录/封面/编号/配对/引号加权</text>
+  <text class="small" x="718" y="180">低置信度 CrossEncoder 精排 → 条目父块上下文</text>
+  <text class="small" x="718" y="200">引用校验 grounding → 自动重答 / SSE warning</text>
+
+  <path class="arrow" d="M262 155 L330 155"/>
+  <text class="small" x="278" y="146">HTTPS</text>
+  <path class="arrow" d="M630 155 L700 155"/>
+
+  <!-- LLM -->
+  <rect class="box-llm" x="700" y="270" width="368" height="82"/>
+  <text class="label" x="718" y="298">LLM 网关 llm.py</text>
+  <text class="small" x="718" y="320">DeepSeek Chat / SSE 流式 · 超时重试 · token/成本计量</text>
+  <text class="small" x="718" y="338">LLMError 统一降级 · 每日预算熔断（Demo）</text>
+  <path class="arrow" d="M884 220 L884 270"/>
+  <text class="small" x="894" y="250">Prompt + 引用块</text>
+
+  <!-- Storage -->
+  <rect class="box" x="330" y="270" width="300" height="220"/>
+  <text class="label" x="348" y="298">持久化与索引</text>
+  <text class="small" x="348" y="322">SQLite WAL：文档注册表 / 会话 / 用户 / 审计</text>
+  <text class="small" x="348" y="342">index_epoch 跨 worker 缓存同步</text>
+  <text class="small" x="348" y="362">Qdrant：页块 + 条目父块（kind / codes）</text>
+  <text class="small" x="348" y="382">uploads：源 PDF · images：引用页缓存</text>
+  <text class="small" x="348" y="402">entry_schema_version / 幂等迁移 v4</text>
+  <text class="small" x="348" y="422">上传任务表 / 租约选主 / 共享限流事件</text>
+  <text class="small" x="348" y="442">备份：SQLite online backup + Qdrant snapshot</text>
+
+  <path class="arrow" d="M480 220 L480 270"/>
+  <path class="arrow" d="M630 380 L700 380" stroke-dasharray="5 4"/>
+  <text class="small" x="636" y="370">召回</text>
+
+  <!-- Ops / Observability -->
+  <rect class="box-ops" x="32" y="270" width="230" height="220"/>
+  <text class="label" x="50" y="298">部署与可观测性</text>
+  <text class="small" x="50" y="322">Docker 多阶段镜像 · 非 root</text>
+  <text class="small" x="50" y="342">Compose 命名卷 · volume-init</text>
+  <text class="small" x="50" y="362">Caddy HTTPS 反代</text>
+  <text class="small" x="50" y="382">多 worker 2× 实测 982 QPS</text>
+  <text class="small" x="50" y="402">Prometheus 指标 + 9 条告警</text>
+  <text class="small" x="50" y="422">Grafana 12 面板 Dashboard</text>
+  <text class="small" x="50" y="442">CI: ruff/mypy/pytest/E2E/Trivy</text>
+  <text class="small" x="50" y="462">GHCR + CycloneDX SBOM + cosign</text>
+
+  <!-- Evaluation -->
+  <rect class="box-ops" x="32" y="520" width="1036" height="88"/>
+  <text class="label" x="50" y="548">质量评估与测试体系</text>
+  <text class="small" x="50" y="570">164 题严格评估集（137 正例 + 27 负例，含 redteam sec01–sec14）· 多轮 34 题 · 离线检索 hit@1=1.0 / MRR=1.0 / nDCG@4=0.9986</text>
+  <text class="small" x="50" y="590">pytest 203 passed · 覆盖率 90.49% · mypy 30 文件 · Playwright E2E 12 场景 · 多 worker/watcher/备份恢复集成 E2E · LLM-as-judge 双轨评估</text>
+
+  <path class="dash" d="M262 380 L330 380"/>
+  <path class="dash" d="M630 155 L700 155" opacity="0"/>
+</svg>

@@ -85,6 +85,9 @@ class FakeRetriever:
 
 
 def fake_chat(prompt: str) -> str:
+    latency_ms = float(os.environ.get("E2E_ASK_LATENCY_MS", "0") or 0)
+    if latency_ms > 0:
+        time.sleep(latency_ms / 1000.0)
     return "这是示例回答：**Navi清A外-41**。[anubis-demo.pdf 第1页]"
 
 

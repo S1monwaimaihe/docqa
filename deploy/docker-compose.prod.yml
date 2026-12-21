@@ -8,7 +8,7 @@ name: docqa-prod
 
 services:
   volume-init:
-    image: docqa:0.4.0
+    image: docqa:0.4.1
     user: root
     entrypoint: ["sh", "-c"]
     command:
@@ -36,7 +36,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: docqa:0.4.0
+    image: docqa:0.4.1
     depends_on:
       volume-init:
         condition: service_completed_successfully

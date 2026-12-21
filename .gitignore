@@ -11,3 +11,4 @@ htmlcov/
 .coverage
 
 backups/
+deploy/demo/.env.demo

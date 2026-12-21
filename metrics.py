@@ -48,6 +48,10 @@ class Metrics:
         self._llm_requests: dict[str, int] = {"ok": 0, "error": 0}
         self._llm_prompt_tokens = 0
         self._llm_completion_tokens = 0
+        self._daily_date = time.strftime("%Y-%m-%d", time.gmtime())
+        self._daily_prompt_tokens = 0
+        self._daily_completion_tokens = 0
+        self._daily_calls = 0
         self._image_failures: dict[str, int] = {}
         self._watcher_ingested = 0
         self._watcher_errors = 0
@@ -79,6 +83,15 @@ class Metrics:
                                 worker_id TEXT PRIMARY KEY,
                                 updated_at REAL NOT NULL,
                                 data TEXT NOT NULL
+                            )"""
+                        )
+                        conn.execute(
+                            """CREATE TABLE IF NOT EXISTS llm_daily_usage (
+                                day TEXT PRIMARY KEY,
+                                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                                calls INTEGER NOT NULL DEFAULT 0,
+                                updated_at REAL NOT NULL
                             )"""
                         )
                         conn.commit()
@@ -211,12 +224,72 @@ class Metrics:
                 self._slow[p] = self._slow.get(p, 0) + 1
             self._persist_locked()
 
+    def _roll_daily_locked(self) -> str:
+        day = time.strftime("%Y-%m-%d", time.gmtime())
+        if day != self._daily_date:
+            self._daily_date = day
+            self._daily_prompt_tokens = 0
+            self._daily_completion_tokens = 0
+            self._daily_calls = 0
+        return day
+
     def record_llm(self, prompt_tokens: int, completion_tokens: int, ok: bool = True) -> None:
+        pt = max(0, int(prompt_tokens))
+        ct = max(0, int(completion_tokens))
         with self._lock:
             self._llm_requests["ok" if ok else "error"] += 1
-            self._llm_prompt_tokens += max(0, int(prompt_tokens))
-            self._llm_completion_tokens += max(0, int(completion_tokens))
+            self._llm_prompt_tokens += pt
+            self._llm_completion_tokens += ct
+            day = self._roll_daily_locked()
+            self._daily_prompt_tokens += pt
+            self._daily_completion_tokens += ct
+            self._daily_calls += 1
+            conn = self._shared_conn
+            if conn is not None:
+                try:
+                    conn.execute(
+                        """INSERT INTO llm_daily_usage(day, prompt_tokens, completion_tokens, calls, updated_at)
+                           VALUES (?,?,?,?,?)
+                           ON CONFLICT(day) DO UPDATE SET
+                             prompt_tokens = prompt_tokens + excluded.prompt_tokens,
+                             completion_tokens = completion_tokens + excluded.completion_tokens,
+                             calls = calls + 1,
+                             updated_at = excluded.updated_at""",
+                        (day, pt, ct, 1, time.time()),
+                    )
+                    conn.commit()
+                except sqlite3.Error as exc:
+                    if not self._shared_persist_error_logged:
+                        self._shared_persist_error_logged = True
+                        logger.warning("写入每日 LLM 用量失败（后续同类错误静默）: %s", exc)
             self._persist_locked()
+
+    def daily_llm_usage(self) -> dict[str, Any]:
+        """返回当日（UTC）全局 LLM 用量：{date, prompt_tokens, completion_tokens, calls}。"""
+        with self._lock:
+            day = self._roll_daily_locked()
+            conn = self._shared_conn
+            if conn is not None:
+                try:
+                    row = conn.execute(
+                        "SELECT prompt_tokens, completion_tokens, calls FROM llm_daily_usage WHERE day = ?",
+                        (day,),
+                    ).fetchone()
+                    if row is not None:
+                        return {
+                            "date": day,
+                            "prompt_tokens": int(row[0] or 0),
+                            "completion_tokens": int(row[1] or 0),
+                            "calls": int(row[2] or 0),
+                        }
+                except sqlite3.Error:
+                    pass
+            return {
+                "date": day,
+                "prompt_tokens": self._daily_prompt_tokens,
+                "completion_tokens": self._daily_completion_tokens,
+                "calls": self._daily_calls,
+            }
 
     def record_image_failure(self, kind: str = "extract") -> None:
         with self._lock:

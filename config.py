@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     # 可选：LLM 计费单价（USD / 1M tokens），仅用于 /metrics 成本估算；默认 0 表示不计价
     llm_price_input_per_1m: float = 0.0
     llm_price_output_per_1m: float = 0.0
+    # 每日 LLM 成本预算（USD；0 表示不限制；需同时配置上方单价，公开 Demo 建议开启）
+    llm_daily_budget_usd: float = 0.0
 
     # 认证：留空时自动在注册表同目录生成/复用 .auth_secret（多 worker 共享即可）
     auth_secret: str = ""
@@ -42,7 +44,7 @@ class Settings(BaseSettings):
     rerank_top_n: int = 15
     # 仅在低置信度（top 向量分偏低或 top1/top2 差距过小）时触发 CrossEncoder，降低高置信查询延迟
     rerank_low_confidence: bool = True
-    rerank_confidence_threshold: float = 0.55
+    rerank_confidence_threshold: float = 0.45
     rerank_margin_threshold: float = 0.02
     excerpt_max_chars: int = 180
     bm25_k1: float = 1.5

@@ -665,3 +665,100 @@ def test_grafana_dashboard_release_workflow_and_dependabot():
     dependabot = Path(".github/dependabot.yml").read_text(encoding="utf-8")
     for eco in ("github-actions", "docker", "uv"):
         assert eco in dependabot
+
+
+def test_generate_demo_docs_seed_demo_and_demo_config(tmp_path, monkeypatch):
+    from auth import UserStore as RealUserStore
+    from ingest import parse_pdf
+    from scripts.generate_demo_docs import build_pdf, generate_all
+    from scripts.seed_demo import seed_demo
+
+    docs_dir = tmp_path / "demo_docs"
+    files = generate_all(docs_dir)
+    assert [p.name for p in files] == [
+        "nova-tactical-demo.pdf",
+        "orbit-tactical-demo.pdf",
+        "platform-handbook-demo.pdf",
+    ]
+    nova = parse_pdf(files[0].read_bytes())
+    assert len(nova) == 6 and any(c["kind"] == "toc" for c in nova)
+    assert any("北极星" in c["text"] for c in nova)
+    assert build_pdf([["标题", "正文"]], "t").startswith(b"%PDF-")
+
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    monkeypatch.setattr(ingest_mod, "UPLOAD_DIR", uploads)
+    monkeypatch.setattr(images_mod, "UPLOAD_DIR", uploads)
+    monkeypatch.setattr(images_mod, "IMAGE_CACHE_DIR", tmp_path / "images")
+    store = DocumentStore(url=":memory:", collection="seed_demo_chunks", registry_path=":memory:")
+    users = RealUserStore(":memory:")
+    try:
+        user, docs = seed_demo(
+            docs_dir, users, store, FakeEmbedModel(), username="demo", password="Starport2026"
+        )
+        assert user["username"] == "demo" and user["role"] == "user"
+        assert len(docs) == 3
+        assert len(store.list_documents(owner_id=user["id"])) == 3
+        # 幂等：再次执行复用账号且不重复入库
+        user2, docs2 = seed_demo(
+            docs_dir, users, store, FakeEmbedModel(), username="demo", password="Starport2026"
+        )
+        assert user2["id"] == user["id"] and len(docs2) == 3
+        assert len(store.list_documents(owner_id=user["id"])) == 3
+        # 错误密码不重建同名用户
+        assert users.authenticate("demo", "Starport2026") is not None
+    finally:
+        store.close()
+        users.close()
+
+    from pathlib import Path as _Path
+
+    demo_compose = _Path("deploy/demo/docker-compose.yml").read_text(encoding="utf-8")
+    for token in ("ALLOW_REGISTRATION: \"0\"", "LLM_DAILY_BUDGET_USD", "127.0.0.1:8001", "demo-docs"):
+        assert token in demo_compose
+    env_example = _Path("deploy/demo/.env.demo.example").read_text(encoding="utf-8")
+    assert "LLM_DAILY_BUDGET_USD" in env_example and "AUTH_SECRET=" in env_example
+    assert _Path("deploy/demo/Caddyfile").is_file() and _Path("deploy/demo/fly.toml").is_file()
+
+
+def test_bench_ask_script_single_worker():
+    from scripts import bench_ask
+
+    result = bench_ask.benchmark(
+        workers=1, latency_ms=5, concurrency=2, count=4, timeout=30.0
+    )
+    assert result["requests"] == 4 and result["errors"] == 0
+    assert result["status_counts"] == {"200": 4}
+    assert result["workers"] == 1 and result["endpoint"] == "/ask"
+
+
+def test_portfolio_docs_screenshots_and_holdout_assets():
+    from pathlib import Path
+
+    portfolio = Path("PORTFOLIO.md").read_text(encoding="utf-8")
+    for token in ("一句话定位", "30 秒演示路径", "4 个技术亮点", "结果速览", "已知限制"):
+        assert token in portfolio
+    readme = Path("README.md").read_text(encoding="utf-8")
+    assert len(readme.encode("utf-8")) < 20000
+    for doc in (
+        "docs/ARCHITECTURE.md",
+        "docs/EVALUATION.md",
+        "docs/SECURITY.md",
+        "docs/RUNBOOK.md",
+        "docs/RERANK_TUNING.md",
+        "docs/TOKEN_COST.md",
+        "docs/DETAILED.md",
+        "docs/assets/architecture.svg",
+        "deploy/demo/README.md",
+    ):
+        assert Path(doc).is_file(), doc
+    shots = sorted(Path("docs/screenshots").glob("*.png"))
+    assert len(shots) >= 5
+    for shot in shots:
+        assert shot.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    holdout = json.loads(Path("eval_holdout.json").read_text(encoding="utf-8"))
+    assert len(holdout) == 18
+    assert sum(1 for it in holdout if it["type"] == "positive") == 13
+    assert sum(1 for it in holdout if it["type"] == "negative") == 5
+    assert len({it["id"] for it in holdout}) == 18
+    assert Path("eval_holdout.json").is_file()

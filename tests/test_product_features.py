@@ -281,3 +281,25 @@ def test_profile_feedback_document_and_session_error_branches(doc_client):
     assert c.get(f"/documents/{doc_id}/pages/1/images/0?variant=bad", headers=h).status_code == 400
     assert c.get("/documents/nope/pages/1", headers=h).status_code == 404
     assert c.get("/documents/nope/pages/1/images", headers=h).status_code == 404
+
+
+def test_llm_daily_budget_blocks_ask_and_stream(doc_client, monkeypatch):
+    import app as app_mod
+
+    c = doc_client
+    token = _token(c, "tester")
+    h = {"Authorization": f"Bearer {token}"}
+    monkeypatch.setattr(app_mod.settings, "llm_price_input_per_1m", 1.0)
+    monkeypatch.setattr(app_mod.settings, "llm_price_output_per_1m", 1.0)
+    monkeypatch.setattr(app_mod.settings, "llm_daily_budget_usd", 0.00001)
+    app_mod.metrics.record_llm(100, 0, ok=True)  # 0.0001 USD >= budget
+    usage = app_mod.metrics.daily_llm_usage()
+    assert usage["calls"] >= 1 and usage["prompt_tokens"] >= 100
+    r = c.post("/ask", json={"question": "CT-001 是什么？"}, headers=h)
+    assert r.status_code == 429 and "额度" in r.json()["detail"]
+    r2 = c.post("/ask/stream", json={"question": "CT-001 是什么？"}, headers=h)
+    assert r2.status_code == 429
+    # 提高预算后恢复
+    monkeypatch.setattr(app_mod.settings, "llm_daily_budget_usd", 100.0)
+    ok = c.post("/ask", json={"question": "CT-001 是什么？"}, headers=h)
+    assert ok.status_code == 200

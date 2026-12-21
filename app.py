@@ -525,6 +525,35 @@ def _rate_limit_or_429(prefix: str, request: Request, limit: int = 20, window: f
         raise HTTPException(status_code=429, detail="请求过于频繁，请稍后再试")
 
 
+def _llm_daily_cost_usd() -> float:
+    usage = metrics.daily_llm_usage()
+    return round(
+        int(usage["prompt_tokens"]) / 1_000_000 * max(0.0, settings.llm_price_input_per_1m)
+        + int(usage["completion_tokens"]) / 1_000_000 * max(0.0, settings.llm_price_output_per_1m),
+        6,
+    )
+
+
+def _ensure_llm_budget(request: Request, user: dict | None = None) -> None:
+    """公开 Demo 的每日 LLM 成本上限（跨 worker 共享当日 token 用量）。"""
+    budget = float(settings.llm_daily_budget_usd or 0.0)
+    if budget <= 0:
+        return
+    cost = _llm_daily_cost_usd()
+    if cost >= budget:
+        _audit(
+            "llm_budget_exceeded",
+            actor=user,
+            request=request,
+            detail=f"cost_usd={cost:.4f};budget_usd={budget:.4f}",
+        )
+        raise HTTPException(
+            status_code=429,
+            detail="今日演示 LLM 额度已用完，请明天再试",
+            headers={"Retry-After": "3600"},
+        )
+
+
 def _audit(
     event: str,
     *,
@@ -1607,7 +1636,8 @@ def _answer_with_grounding_retry(rewritten: str, hits: list[dict]) -> str:
 
 
 @app.post("/ask", response_model=AskResponse)
-def ask(req: AskRequest, user: dict = Depends(_current_user)) -> AskResponse:
+def ask(req: AskRequest, request: Request, user: dict = Depends(_current_user)) -> AskResponse:
+    _ensure_llm_budget(request, user)
     rewritten, hits = _prepare_ask(req, user)
     answer = _answer_with_grounding_retry(rewritten, hits)
     sources = [Source(**_source_dict(h)) for h in hits]
@@ -1723,6 +1753,7 @@ async def stream_answer_events(
 async def ask_stream(
     req: AskRequest, request: Request, user: dict = Depends(_current_user)
 ) -> StreamingResponse:
+    _ensure_llm_budget(request, user)
     rewritten, hits = _prepare_ask(req, user)
     prompt = build_prompt(rewritten, hits)
     sources = [Source(**_source_dict(h)) for h in hits]

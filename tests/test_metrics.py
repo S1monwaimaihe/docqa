@@ -84,6 +84,10 @@ def test_shared_metrics_aggregates_multiple_workers(tmp_path):
         assert 'docqa_llm_completion_tokens_total 1500' in text
         assert 'docqa_image_failures_total{kind="extract"} 1' in text
         assert "docqa_watcher_ingested_total 1" in text
+        usage = a.daily_llm_usage()
+        assert usage["prompt_tokens"] == 3000 and usage["completion_tokens"] == 1500
+        assert usage["calls"] == 2
+        assert b.daily_llm_usage()["prompt_tokens"] == 3000
     finally:
         a.close_shared()
         b.close_shared()

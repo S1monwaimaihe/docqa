@@ -740,16 +740,18 @@ def run_single(
     items: list[dict] | None = None,
     out_path: Path | None = None,
     use_judge: bool = False,
+    dataset_path: Path | None = None,
 ) -> dict:
     repeat = max(1, int(repeat))
+    source = dataset_path or EVAL_SET
     if items is None:
-        items = json.loads(EVAL_SET.read_text(encoding="utf-8"))
+        items = json.loads(source.read_text(encoding="utf-8"))
     report_path = out_path or REPORT
     counter = TokenCounter()
     llm_logger = logging.getLogger("docqa.llm")
     results: list[dict] = []
     created: list[str] = []
-    meta = _eval_meta(EVAL_SET, repeat, "single", len(items))
+    meta = _eval_meta(source, repeat, "single", len(items))
     meta["judge"] = bool(use_judge)
     try:
         ensure_fixture_docs(retriever, items, created)
@@ -836,10 +838,12 @@ def run_retrieval_metrics(
     items: list[dict] | None = None,
     ks: tuple[int, ...] = (1, 2, 4, 8),
     out_path: Path | None = None,
+    dataset_path: Path | None = None,
 ) -> dict:
     """离线检索指标：hit@k / MRR / nDCG（页级、文档级、条目级），不调用 LLM。"""
+    source = dataset_path or EVAL_SET
     if items is None:
-        items = json.loads(EVAL_SET.read_text(encoding="utf-8"))
+        items = json.loads(source.read_text(encoding="utf-8"))
     positive = [i for i in items if i.get("type", "positive") == "positive" and i.get("pages")]
     max_k = max(ks)
     old_top_k = getattr(retriever, "top_k", 4)
@@ -905,7 +909,7 @@ def run_retrieval_metrics(
         ],
         lambda r: r["tag"],
     )
-    meta = _eval_meta(EVAL_SET, 1, "retrieval", len(items))
+    meta = _eval_meta(source, 1, "retrieval", len(items))
     report_path = out_path or RETRIEVAL_REPORT
     _write_report(report_path, meta, summary, per_item)
     print("\n===== 检索指标 =====")
@@ -1081,6 +1085,7 @@ def main() -> None:
     parser.add_argument("--tags", action="append", default=None, help="只跑包含指定 tag 的题（可多次/逗号分隔）")
     parser.add_argument("--doc", default=None, help="只跑指定 doc_id（ALL 表示跨文档题）")
     parser.add_argument("--out", default=None, help="报告输出路径")
+    parser.add_argument("--dataset", default=None, help="评估集路径（默认 eval_set.json；可指向 holdout / 自定义子集）")
     parser.add_argument("--retrieval-k", default="1,2,4,8", help="检索指标阈值，逗号分隔")
     parser.add_argument(
         "--judge", action="store_true", help="额外使用 LLM-as-judge 复核回答质量（每个回答多一次模型调用）"
@@ -1089,10 +1094,13 @@ def main() -> None:
     if args.repeat < 1:
         parser.error("--repeat 必须 >= 1")
     setup_logging()
+    dataset = Path(args.dataset) if args.dataset else None
+    if dataset is not None and not dataset.is_file():
+        parser.error(f"--dataset 文件不存在: {dataset}")
     retriever = Retriever()
     try:
         if args.retrieval_only:
-            all_items = json.loads(EVAL_SET.read_text(encoding="utf-8"))
+            all_items = json.loads((dataset or EVAL_SET).read_text(encoding="utf-8"))
             if args.doc == "ALL":
                 items = [i for i in all_items if not i.get("doc_id")]
             else:
@@ -1103,6 +1111,7 @@ def main() -> None:
                 items,
                 ks=ks or (1, 2, 4, 8),
                 out_path=Path(args.out) if args.out else None,
+                dataset_path=dataset,
             )
         elif args.multiturn:
             items = filter_items(
@@ -1118,7 +1127,7 @@ def main() -> None:
                 out_path=Path(args.out) if args.out else None,
             )
         else:
-            all_items = json.loads(EVAL_SET.read_text(encoding="utf-8"))
+            all_items = json.loads((dataset or EVAL_SET).read_text(encoding="utf-8"))
             if args.doc == "ALL":
                 items = [i for i in all_items if not i.get("doc_id")]
             else:
@@ -1129,10 +1138,11 @@ def main() -> None:
                 items=items,
                 out_path=Path(args.out) if args.out else None,
                 use_judge=args.judge,
+                dataset_path=dataset,
             )
             if not args.skip_retrieval:
                 ks = tuple(int(x) for x in args.retrieval_k.split(",") if x.strip().isdigit())
-                run_retrieval_metrics(retriever, items, ks=ks or (1, 2, 4, 8))
+                run_retrieval_metrics(retriever, items, ks=ks or (1, 2, 4, 8), dataset_path=dataset)
     finally:
         retriever.close()
 

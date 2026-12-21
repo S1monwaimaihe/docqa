@@ -1,0 +1,108 @@
+# Demo 部署：独立项目名/卷/端口，演示数据为脚本生成的无版权风险虚构 PDF。
+# 本地验证（不启动 Caddy）：docker compose -f deploy/demo/docker-compose.yml --env-file deploy/demo/.env.demo up -d
+# VPS + HTTPS：设置 DEMO_DOMAIN 后 `up -d` 会同时启动 Caddy 自动申请证书。
+name: docqa-demo
+
+services:
+  volume-init:
+    image: ${DOCQA_IMAGE:-docqa:0.4.0}
+    user: root
+    entrypoint: ["sh", "-c"]
+    command:
+      - "mkdir -p /data/sqlite /data/uploads /data/images /data/backups /models && chown 1000:1000 /models && chown -R 1000:1000 /data/sqlite /data/uploads /data/images /data/backups"
+    volumes:
+      - demo-sqlite:/data/sqlite
+      - demo-uploads:/data/uploads
+      - demo-images:/data/images
+      - demo-backups:/data/backups
+      - demo-models:/models
+    restart: "no"
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.4
+    restart: unless-stopped
+    volumes:
+      - demo-qdrant:/qdrant/storage
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  docqa:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: ${DOCQA_IMAGE:-docqa:0.4.0}
+    depends_on:
+      volume-init:
+        condition: service_completed_successfully
+      qdrant:
+        condition: service_started
+    env_file:
+      - .env.demo
+    environment:
+      HF_ENDPOINT: https://hf-mirror.com
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_COLLECTION: docqa_demo_chunks
+      DOCQA_REGISTRY: /app/data/sqlite/registry.sqlite
+      METRICS_DB: /app/data/sqlite/metrics.sqlite
+      AUTH_SECRET: "${AUTH_SECRET:?请在 deploy/demo/.env.demo 中设置 AUTH_SECRET}"
+      AUTH_COOKIE_SECURE: "${AUTH_COOKIE_SECURE:-1}"
+      ALLOW_REGISTRATION: "0"
+      LLM_DAILY_BUDGET_USD: "${LLM_DAILY_BUDGET_USD:-1.0}"
+      USE_RERANKER: "0"
+      USE_QUERY_REWRITE: "1"
+      WEB_CONCURRENCY: "${WEB_CONCURRENCY:-1}"
+      UPLOAD_WATCH_INTERVAL: "0"
+      AUTO_INGEST_OWNER: ""
+      MAX_PENDING_UPLOADS: "2"
+    ports:
+      # 仅本机回环；由 Caddy 终止 TLS 后转发。
+      - "127.0.0.1:8001:8000"
+    volumes:
+      - demo-sqlite:/app/data/sqlite
+      - demo-uploads:/app/data/uploads
+      - demo-images:/app/data/images
+      - demo-backups:/app/data/backups
+      - demo-models:/models
+      - ./docs:/demo-docs:ro
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+  caddy:
+    image: caddy:2-alpine
+    depends_on:
+      docqa:
+        condition: service_healthy
+    environment:
+      DEMO_DOMAIN: "${DEMO_DOMAIN:-localhost}"
+      DEMO_EMAIL: "${DEMO_EMAIL:-}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+
+volumes:
+  demo-qdrant:
+  demo-sqlite:
+  demo-uploads:
+  demo-images:
+  demo-backups:
+  demo-models:
+  caddy-data:
+  caddy-config:

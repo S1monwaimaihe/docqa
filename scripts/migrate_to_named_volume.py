@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-DEFAULT_IMAGE = "docqa:0.4.0"
+DEFAULT_IMAGE = "docqa:0.4.1"
 VOL_SQLITE = "docqa_prod_sqlite"
 VOL_UPLOADS = "docqa_prod_uploads"
 VOL_IMAGES = "docqa_prod_images"

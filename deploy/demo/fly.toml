@@ -1,0 +1,48 @@
+# Fly.io 单容器 Demo 示例：内嵌 Qdrant 本地目录 + /models 卷缓存 embedding 模型。
+# 使用前在仓库根目录执行：fly launch --copy-config --config deploy/demo/fly.toml --no-deploy
+# 并设置 secrets：DEEPSEEK_API_KEY、AUTH_SECRET、LLM_PRICE_INPUT_PER_1M、LLM_PRICE_OUTPUT_PER_1M、LLM_DAILY_BUDGET_USD
+app = "docqa-demo"
+primary_region = "sin"
+
+[build]
+  dockerfile = "../../Dockerfile"
+
+[env]
+  HF_ENDPOINT = "https://hf-mirror.com"
+  QDRANT_URL = "/app/data/qdrant_local"
+  QDRANT_COLLECTION = "docqa_demo_chunks"
+  DOCQA_REGISTRY = "/app/data/registry.sqlite"
+  METRICS_DB = "/app/data/metrics.sqlite"
+  AUTH_COOKIE_SECURE = "1"
+  ALLOW_REGISTRATION = "0"
+  LLM_DAILY_BUDGET_USD = "1.0"
+  USE_RERANKER = "0"
+  USE_QUERY_REWRITE = "1"
+  WEB_CONCURRENCY = "1"
+  UPLOAD_WATCH_INTERVAL = "0"
+
+[[mounts]]
+  source = "docqa_demo_data"
+  destination = "/app/data"
+
+[[mounts]]
+  source = "docqa_demo_models"
+  destination = "/models"
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+[[http_service.checks]]
+  interval = "30s"
+  timeout = "5s"
+  grace_period = "60s"
+  method = "GET"
+  path = "/ready"
+
+[[vm]]
+  size = "shared-cpu-2x"
+  memory = "2gb"

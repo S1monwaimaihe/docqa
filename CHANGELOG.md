@@ -1,3 +1,40 @@
+# 变更说明：作品集、Demo 与评估/调优收尾（v0.4.1）
+
+- 变更日期：2026-12-21
+- 变更范围：面试作品集与文档体系、公网 Demo 配置与无版权风险示例 PDF、holdout 评估与人工抽检、`/ask` 并发压测、Reranker 阈值调优、上下文 token 成本、LLM 每日预算熔断、Grafana 实跑截图
+- 验证结论：`ruff`、`mypy`（30 文件）通过；`pytest` **207 passed**（`QDRANT_TEST_URL` + `OCR_REAL_TEST=1`，覆盖率 **90.17%**）；Playwright E2E **12 passed**；holdout 检索 hit@1 **0.9231**、nDCG@4 **0.9716**，真实 LLM+judge **13/13 正例 + 5/5 负例**（judge 18/18，均分 97.2）；`/ask` 64 并发 300ms 桩 1 worker **84.73 QPS**（p95 592.83ms）→ 2 workers **94.51 QPS**（p95 528.46ms）。
+
+---
+
+## 1. 面试作品集与文档体系
+
+- 新增 `PORTFOLIO.md`：一句话定位、手写架构图 `docs/assets/architecture.svg`、30 秒演示路径、4 个技术亮点、结果速览、已知限制与深入阅读。
+- 新增 `docs/ARCHITECTURE.md`、`docs/EVALUATION.md`、`docs/SECURITY.md`、`docs/RUNBOOK.md`、`docs/RERANK_TUNING.md`、`docs/TOKEN_COST.md`；原完整 README 迁至 `docs/DETAILED.md`，`README.md` 精简为导航式入口（6.7KB）。
+- 实拍截图 8 张（`docs/screenshots/01`–`08`）：登录、聊天引用与图片、引用原文高亮、文档管理、账号安全、Grafana Dashboard、管理员审计、GitHub Actions 运行记录；新增 `scripts/capture_demo.py` 自动抓取 Demo 截图。
+
+## 2. 公开 Demo 栈
+
+- 新增 `deploy/demo/`：独立 Compose 项目 `docqa-demo`（端口 8001、独立命名卷）、`Caddyfile` 自动 HTTPS（按 `DEMO_DOMAIN`）、Fly.io `fly.toml`、`.env.demo.example`、部署 README；演示配置 `ALLOW_REGISTRATION=0`、独立演示账号、共享限流、`LLM_DAILY_BUDGET_USD` 费用熔断；`deploy/demo/.env.demo` 已加入 `.gitignore`。
+- 新增 `scripts/generate_demo_docs.py`，生成 3 份无版权风险虚构 PDF（共 14 页，含 CT/T 编号、跨文档同编号与内嵌示意图）作为演示语料；新增 `scripts/seed_demo.py` 幂等创建演示账号并入库（21 chunks）。
+- 新增每日 LLM 预算熔断：`config.llm_daily_budget_usd`、`metrics.llm_daily_usage` 共享 SQLite 按 UTC 日累计；`/ask` 与 `/ask/stream` 超预算时写 `llm_budget_exceeded` 审计并返回 429（`Retry-After: 3600`）；`/metrics` 输出每日用量。
+
+## 3. 评估与性能验证
+
+- 新增 `eval_holdout.json`（18 题：13 正例覆盖主评估集未出现的新条目 + 5 负例，含注入与红队）与 `eval.py --dataset`；离线检索 13 正例 hit@1 0.9231 / hit@2 1.0 / MRR 0.9615 / nDCG@4 0.9716 / doc+entry hit 1.0；真实 LLM+judge 18/18 通过（12 张图片检查 0 问题，平均延迟 1.32s，prompt 922 / completion 362 tokens）；`docs/EVALUATION.md` 记录 6 题人工抽检与同源 judge 偏差风险。
+- 新增 `scripts/bench_ask.py`（可启单/多 worker mock 应用并压测 `/ask`）；`tests/e2e/mock_app.py` 增加 `E2E_ASK_LATENCY_MS` 固定延迟桩与 `SHARED_STORAGE` 多 worker 模式；`scripts/load_test.py` 支持 POST 请求体、修复错误状态统计并绕过本机代理。
+- 压测结果（300ms 固定延迟桩，16/32/64 并发 × 1/2 worker，0 错误）：64 并发 1 worker 84.73 QPS（p50 460.5ms / p95 592.83ms）→ 2 workers 94.51 QPS（p50 406.27ms / p95 528.46ms）。
+- 新增 `scripts/tune_reranker.py`（53 题：主评估集 40 + holdout 13）：always_off hit@1 0.9811 / nDCG@4 0.9930；always_on hit@1 0.8491；阈值 0.45 门控触发率 7.55%、hit@1 0.9623；阈值 0.55 触发率 13.21%、hit@1 0.9434。结论：默认关闭精排，门控默认阈值由 0.55 调整为 **0.45**（`RERANK_CONFIDENCE_THRESHOLD`），单 pair 精排约 406.68ms。
+- 新增 `scripts/analyze_tokens.py`：137 正例下 full_library 平均 116388.7 tokens → top4_pages_full 739.1（-99.36%）→ top4_excerpt_only 634.0；按 $0.27/1M input 估算单次成本从 $0.0314 降至 $0.0002。
+- 可观测性：Grafana OSS 11.6.0 + Prometheus 实跑加载 `deploy/grafana-dashboard.json`（面板多实例改为 `sum/avg` 聚合）并截图；`docs/RUNBOOK.md` 补充导入与截图说明。
+
+## 4. 测试与配置
+
+- 新增测试：LLM 每日预算 429（`/ask` 与 `/ask/stream`）、共享 `daily_llm_usage` 跨实例聚合、Demo 生成/入库/配置、`bench_ask` 单 worker、`PORTFOLIO`/文档/截图/holdout 资产校验；`pyproject.toml` 覆盖率 omit 补充离线脚本。
+- `.env.example` 补充混合检索/重排/BM25/摘录长度配置项；`tests/test_e2e_multiworker.py` 在 Windows 下改为进程树清理并放宽启动等待。
+- 版本号更新为 `0.4.1`（`pyproject.toml`、`uv.lock`、Compose 镜像与迁移脚本默认镜像）。
+
+---
+
 # 变更说明：P2 工程与模型优化（v0.4.0）
 
 - 变更日期：2026-12-21

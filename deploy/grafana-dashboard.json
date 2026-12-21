@@ -118,7 +118,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "docqa_storage_disk_free_ratio",
+          "expr": "avg(docqa_storage_disk_free_ratio)",
           "legendFormat": ""
         }
       ],
@@ -166,7 +166,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "docqa_llm_estimated_cost_usd_total",
+          "expr": "sum(docqa_llm_estimated_cost_usd_total)",
           "legendFormat": ""
         }
       ],
@@ -284,12 +284,12 @@
       },
       "targets": [
         {
-          "expr": "rate(docqa_llm_prompt_tokens_total[5m])",
+          "expr": "sum(rate(docqa_llm_prompt_tokens_total[5m]))",
           "legendFormat": "prompt",
           "refId": "A"
         },
         {
-          "expr": "rate(docqa_llm_completion_tokens_total[5m])",
+          "expr": "sum(rate(docqa_llm_completion_tokens_total[5m]))",
           "legendFormat": "completion",
           "refId": "B"
         }
@@ -316,12 +316,12 @@
       },
       "targets": [
         {
-          "expr": "increase(docqa_watcher_ingested_total[1h])",
+          "expr": "sum(increase(docqa_watcher_ingested_total[1h]))",
           "legendFormat": "ingested",
           "refId": "A"
         },
         {
-          "expr": "increase(docqa_watcher_errors_total[1h])",
+          "expr": "sum(increase(docqa_watcher_errors_total[1h]))",
           "legendFormat": "errors",
           "refId": "B"
         }
@@ -349,7 +349,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "increase(docqa_slow_requests_total[1h])",
+          "expr": "sum(increase(docqa_slow_requests_total[1h]))",
           "legendFormat": ""
         }
       ],
@@ -375,7 +375,7 @@
       },
       "targets": [
         {
-          "expr": "increase(docqa_image_failures_total[1h])",
+          "expr": "sum by (kind) (increase(docqa_image_failures_total[1h]))",
           "legendFormat": "{{kind}}",
           "refId": "A"
         }
@@ -402,12 +402,12 @@
       },
       "targets": [
         {
-          "expr": "docqa_documents",
+          "expr": "sum(docqa_documents)",
           "legendFormat": "documents",
           "refId": "A"
         },
         {
-          "expr": "docqa_sessions",
+          "expr": "sum(docqa_sessions)",
           "legendFormat": "sessions",
           "refId": "B"
         }

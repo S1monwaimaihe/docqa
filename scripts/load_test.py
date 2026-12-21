@@ -100,6 +100,9 @@ def run_load(
     count: int = 0,
     timeout: float = 5.0,
     token: str = "",
+    method: str = "GET",
+    body: bytes | None = None,
+    content_type: str = "",
 ) -> dict[str, Any]:
     url = base_url.rstrip("/") + path
     # 本机压测绕过系统 HTTP_PROXY，避免代理把 127.0.0.1 请求转成 502
@@ -108,6 +111,8 @@ def run_load(
     headers = {"User-Agent": "docqa-load-test"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if content_type:
+        headers["Content-Type"] = content_type
     latencies: list[float] = []
     statuses: list[int | str] = []
     error_samples: list[str] = []
@@ -129,7 +134,12 @@ def run_load(
                     break
                 done += 1
             status, ms = _request_once(
-                url, timeout=timeout, headers=headers, opener=worker_opener
+                url,
+                timeout=timeout,
+                headers=headers,
+                method=method,
+                body=body,
+                opener=worker_opener,
             )
             local_status.append(status)
             local_lat.append(ms)
